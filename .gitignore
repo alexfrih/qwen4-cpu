@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.gguf
+*.bin
+*.imatrix
+tiktoken.model
+.env
+*.log
+ik_llama.cpp/
+build/
+docker-bins/

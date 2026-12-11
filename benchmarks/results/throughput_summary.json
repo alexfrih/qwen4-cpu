@@ -1,0 +1,108 @@
+{
+  "model": "Qwen4-35B-A3B (GSQ3-HCQ5-F32R, 13.16 GiB active + 21 GiB n-gram on NVMe)",
+  "engine": "ik_llama.cpp + 9 C++/SIMD patches + GCC LTO",
+  "shortlists": {
+    "target_latin_pure": {
+      "tokens": 142208,
+      "of_vocab": 248320,
+      "reduction": 1.75
+    },
+    "draft_mtp": {
+      "tokens": 16384,
+      "reduction": 15.16
+    }
+  },
+  "baseline_stock": {
+    "hardware": "4 vCPU AVX2, stock Q4_K_M (29.3 GiB RAM)",
+    "chat_tps": 5.7
+  },
+  "pure_cpu_tiers": [
+    {
+      "tier": "Hetzner cx33 (4 vCPU EPYC-Rome, 8 GB RAM, --low-ram cgroup)",
+      "price_eur_mo": 8.49,
+      "ram_gib": 7.6,
+      "swap_gib": 0.0,
+      "cold_tps": 7.51,
+      "warm_code_tps": 13.2
+    },
+    {
+      "tier": "Hetzner cx43 (8 vCPU EPYC-Rome, 16 GB RAM)",
+      "price_eur_mo": 15.99,
+      "ram_gib": 13.7,
+      "chat_tps": 25.16,
+      "pure_code_tps": 29.89
+    },
+    {
+      "tier": "Desktop Intel Core i9-12900K (8 P-cores pinned, AVX2, local NVMe, 0 GPU)",
+      "ram_gib": 14.02,
+      "cold_boot_sec": 9.0,
+      "chat_tps": 14.2,
+      "ts_code_tps": 16.46,
+      "ts_refactor_tps": 18.06,
+      "cli_code_tps": 20.3
+    },
+    {
+      "tier": "MacBook Air Apple M5 (10c: 4 Super + 6 Eff, 24 GB RAM, loaded desktop, pure CPU NEON, 0 GPU)",
+      "ram_gib": 14.5,
+      "cold_boot_sec": 13.29,
+      "chat_tps": 18.4,
+      "ts_code_tps": 16.4,
+      "warmup_peak_tps": 20.3,
+      "ts_refactor_tps": 16.8,
+      "note": "Measured on fanless 24 GB laptop with ~15 GB background desktop apps resident; -dple active (20.27 GiB n-gram deferred to NVMe)"
+    },
+    {
+      "tier": "Mac Mini Apple M6 (12c: 2 Super + 4 Perf + 6 Eff, 32 GB RAM, pure CPU NEON, 0 GPU)",
+      "ram_gib": 14.52,
+      "cold_boot_sec": 3.96,
+      "chat_tps": 47.8,
+      "ts_code_tps": 51.9,
+      "ts_refactor_tps": 54.2,
+      "ts_refactor_t8_peak_tps": 61.0,
+      "prompt_eval_tps": 163.6,
+      "low_ram_boot_sec": 0.61,
+      "low_ram_code_tps": 41.5,
+      "note": "Measured at -t 10 (and -t 8 for 61.0 tok/s refactor) with macOS -dple/-dexp patch active (0% GPU)"
+    },
+    {
+      "tier": "Windows Server 2025 (4c/8t Intel Xeon Platinum 8370C, standalone 0-DLL .exe, 0 GPU)",
+      "ram_gib": 14.5,
+      "cold_boot_sec": 11.09,
+      "chat_tps": 12.2,
+      "ts_code_tps": 15.3,
+      "ts_refactor_tps": 16.1,
+      "avx512_refactor_tps": 11.4,
+      "note": "Measured live with standalone zero-DLL qwen4-server-windows-x86_64-avx2.exe (-dple active: 20.27 GiB n-gram deferred on NVMe, 649 repacked tensors); AVX2 beat AVX-512 on Win64 ABI/Ice Lake"
+    },
+    {
+      "tier": "Hetzner cx53 (16 vCPU EPYC-Rome, 32 GB RAM)",
+      "price_eur_mo": 29.49,
+      "ram_gib": 14.02,
+      "raw_1tok_tps": 25.12,
+      "chat_tps": 31.04,
+      "live_code_eval_avg_tps": 35.3,
+      "live_code_eval_pass2": "10/10",
+      "pure_code_tps": 45.64,
+      "pure_code_verify_tps": 42.39,
+      "multi_turn_ts_refactor_tps": 71.5
+    },
+    {
+      "tier": "Hetzner cpx42 (8 vCPU EPYC-Genoa DDR5 AVX-512, 16 GB RAM, 0 swap)",
+      "price_eur_mo": 69.49,
+      "ram_gib": 13.63,
+      "swap_gib": 0.0,
+      "live_ts_turn1_tps": 40.5,
+      "live_ts_turn2_avg_tps": 47.3,
+      "live_ts_turn2_peak_tps": 51.9,
+      "ttft_sec": 0.49
+    },
+    {
+      "tier": "Hetzner cpx62 (16 vCPU EPYC-Genoa DDR5 AVX-512, 32 GB RAM)",
+      "price_eur_mo": 110.49,
+      "ram_gib": 13.7,
+      "chat_tps": 54.4,
+      "pure_code_tps": 77.7,
+      "gsq2_refactor_tps": 84.6
+    }
+  ]
+}

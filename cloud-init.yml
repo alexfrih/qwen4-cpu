@@ -1,0 +1,21 @@
+#cloud-config
+# Paste this file into the "Cloud config / User data" field when creating any Ubuntu 24.04 VPS
+# on Hetzner, OVHcloud, Contabo, Netcup, DigitalOcean, HostHatch, or Vultr.
+# Zero SSH needed: qwen4-cpu installs automatically, generates a random Bearer API key in
+# /root/qwen4-api-key.txt (chmod 600), and opens the Web Chat + OpenAI API on :8080.
+
+package_update: true
+packages:
+  - curl
+  - python3
+  - ca-certificates
+  - libgomp1
+  - openssl
+
+runcmd:
+  - |
+    set -eu
+    umask 077
+    KEY="sk-$(openssl rand -hex 24)"
+    printf '%s\n' "$KEY" > /root/qwen4-api-key.txt
+    curl -fsSL https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.sh | bash -s -- --system --port 8080 --api-key "$KEY"

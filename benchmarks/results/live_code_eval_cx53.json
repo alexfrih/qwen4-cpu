@@ -1,0 +1,78 @@
+{
+  "pass1": 5,
+  "pass2": 10,
+  "total": 10,
+  "avg_tps": 35.3,
+  "tasks": [
+    {
+      "id": "1. LiveCodeBench Algo (Python)",
+      "status": "PASS@2 (fixed!)",
+      "tps": 33.2,
+      "ntok": 1005,
+      "err": "Traceback (most recent call last):\n  File \"/tmp/tmpd3tsdmlu.py\", line 46, in <module>\n    assert max_non_overlapping_weighted_intervals([(1, 2, 50), (3, 5, 20), (6, 19, 100), (2, 100, 150)]) == 170\n  "
+    },
+    {
+      "id": "2. SWE-bench Multi-Bug Repair (Python)",
+      "status": "PASS@1",
+      "tps": 32.4,
+      "ntok": 1172,
+      "err": ""
+    },
+    {
+      "id": "3. Asyncio Singleflight LRU Cache (Python)",
+      "status": "PASS@2 (fixed!)",
+      "tps": 37.8,
+      "ntok": 1266,
+      "err": "TIMEOUT (>15s)"
+    },
+    {
+      "id": "4. JS Concurrency Pool + Priority + Abort (Node)",
+      "status": "PASS@2 (fixed!)",
+      "tps": 34.2,
+      "ntok": 2162,
+      "err": "file:///tmp/tmpuk3bzgen.mjs:170\n        task.resolve(value);\n             ^\n\nTypeError: task.resolve is not a function\n    at file:///tmp/tmpuk3bzgen.mjs:170:14\n    at runNextTicks (node:internal/proc"
+    },
+    {
+      "id": "5. Recursive-Descent Math Parser (Node JS)",
+      "status": "PASS@2 (fixed!)",
+      "tps": 31.6,
+      "ntok": 1812,
+      "err": "file:///tmp/tmp9v2rtxj9.mjs:126\n  if (!atEnd()) throw new SyntaxError('Unexpected token after expression');\n                      ^\n\nSyntaxError: Unexpected token after expression\n    at evalExpr (fil"
+    },
+    {
+      "id": "6. RFC-4180 Edge-Case CSV Parser (Python)",
+      "status": "PASS@1",
+      "tps": 33.4,
+      "ntok": 1168,
+      "err": ""
+    },
+    {
+      "id": "7. SQL Gaps-and-Islands Sessionization (SQLite)",
+      "status": "PASS@1",
+      "tps": 30.2,
+      "ntok": 656,
+      "err": ""
+    },
+    {
+      "id": "8. Shortest Path with K Wall-Breaks (Python)",
+      "status": "PASS@1",
+      "tps": 35.7,
+      "ntok": 1559,
+      "err": ""
+    },
+    {
+      "id": "9. Terminal-Bench Safe Bash Script (Bash)",
+      "status": "PASS@2 (fixed!)",
+      "tps": 31.9,
+      "ntok": 1092,
+      "err": "Traceback (most recent call last):\n  File \"/tmp/tmpa5_wtgot.py\", line 20, in <module>\n    assert lines == expected, f\"Got {lines} != {expected}\"\n           ^^^^^^^^^^^^^^^^^\nAssertionError: Got ['3\\ts"
+    },
+    {
+      "id": "10. Accounting Ledger Multi-Bug Fix (Python)",
+      "status": "PASS@1",
+      "tps": 37.9,
+      "ntok": 1929,
+      "err": ""
+    }
+  ]
+}

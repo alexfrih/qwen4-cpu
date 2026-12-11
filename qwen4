@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""qwen4: One-command installer, hardware doctor, and live launcher for qwen4-cpu.
+
+Pure Python 3 standard library (zero external dependencies).
+
+Commands:
+    ./qwen4 doctor              Inspect CPU/RAM/disk and show optimal profile + expected tok/s
+    ./qwen4 install [flags]     Auto-configured 1-command Ubuntu/Linux VPS install + systemd deploy
+    ./qwen4 start [flags]       Launch Web Chat immediately + pure-CPU llama-server with live load bar
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import pathlib
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import webbrowser
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent
+
+
+def _parse_cpu_list(spec: str) -> list[int]:
+    cpus: list[int] = []
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return sorted(set(cpus))
+
+
+def _first_logical_per_core(cpu_ids: list[int]) -> list[int]:
+    cpu_base = pathlib.Path("/sys/devices/system/cpu")
+    seen_cores: set[tuple[int, int]] = set()
+    picked: list[int] = []
+    for cid in sorted(cpu_ids):
+        c_path = cpu_base / f"cpu{cid}" / "topology" / "core_id"
+        p_path = cpu_base / f"cpu{cid}" / "topology" / "physical_package_id"
+        try:
+            key = (int(p_path.read_text().strip()) if p_path.is_file() else 0, int(c_path.read_text().strip()))
+        except Exception:
+            key = (0, cid)
+        if key not in seen_cores:
+            seen_cores.add(key)
+            picked.append(cid)
+    return picked
+
+
+def detect_p_cores() -> list[int]:
+    """On Linux Intel hybrid CPUs (P-cores + E-cores), return 1 logical CPU per physical P-core."""
+    if platform.system() != "Linux":
+        return []
+    # Authoritative kernel PMU topology for Intel hybrid CPUs (avoids Turbo Boost Max 3.0 freq splits)
+    p_sys = pathlib.Path("/sys/devices/cpu_core/cpus")
+    e_sys = pathlib.Path("/sys/devices/cpu_atom/cpus")
+    if p_sys.is_file() and e_sys.is_file():
+        try:
+            p_all = _parse_cpu_list(p_sys.read_text())
+            p_phys = _first_logical_per_core(p_all)
+            if len(p_phys) >= 2:
+                return p_phys
+        except Exception:
+            pass
+
+    # Fallback: cluster by midpoint between min (E-core) and max (P-core) frequency
+    cpu_base = pathlib.Path("/sys/devices/system/cpu")
+    freqs: dict[int, int] = {}
+    for entry in sorted(cpu_base.glob("cpu[0-9]*")):
+        try:
+            cid = int(entry.name[3:])
+            f_path = entry / "cpufreq" / "cpuinfo_max_freq"
+            if f_path.is_file():
+                freqs[cid] = int(f_path.read_text().strip())
+        except Exception:
+            continue
+    if not freqs:
+        return []
+    lo_f, hi_f = min(freqs.values()), max(freqs.values())
+    if hi_f < lo_f * 1.15:
+        return []
+    mid_f = (lo_f + hi_f) / 2.0
+    p_all = [cid for cid, f in sorted(freqs.items()) if f > mid_f]
+    p_phys = _first_logical_per_core(p_all)
+    return p_phys if len(p_phys) >= 2 else []
+
+
+def detect_hardware() -> dict:
+    sys_name = platform.system()
+    arch = platform.machine() or "unknown"
+    cpu = platform.processor() or arch
+    cores = os.cpu_count() or 4
+    avx512 = False
+    isa = "ARM64 (NEON)" if arch in ("arm64", "aarch64") else "AVX2"
+    ram_gb = 0.0
+    disk_gb = round(shutil.disk_usage(REPO_ROOT).free / (1024**3), 1)
+
+    if pathlib.Path("/proc/cpuinfo").exists():
+        txt = pathlib.Path("/proc/cpuinfo").read_text(errors="ignore")
+        m = re.search(r"^model name\s*:\s*(.+)$", txt, re.M)
+        if m:
+            cpu = " ".join(m.group(1).split())
+        flags_m = re.search(r"^flags\s*:\s*(.+)$", txt, re.M)
+        if flags_m:
+            flags = set(flags_m.group(1).split())
+            avx512 = (
+                {"avx512f", "avx512bw", "avx512dq", "avx512vl"}.issubset(flags)
+                and bool(flags & {"avx512_vnni", "avx512vnni"})
+                and bool(flags & {"avx512_vbmi", "avx512vbmi"})
+            )
+            isa = "AVX-512" if avx512 else ("AVX2" if "avx2" in flags else arch)
+    elif sys_name == "Darwin":
+        try:
+            brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
+            if brand:
+                cpu = brand
+        except Exception:
+            pass
+        try:
+            mem_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip())
+            ram_gb = round(mem_bytes / (1024**3), 1)
+        except Exception:
+            pass
+    elif sys_name == "Windows":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                val, _ = winreg.QueryValueEx(k, "ProcessorNameString")
+                if val:
+                    cpu = " ".join(str(val).split())
+        except Exception:
+            pass
+        try:
+            import ctypes
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                ram_gb = round(st.ullTotalPhys / (1024**3), 1)
+            # PF_AVX512F_INSTRUCTIONS_AVAILABLE = 41 (Windows 10 2004+ / Windows 11 / Server 2022+)
+            if ctypes.windll.kernel32.IsProcessorFeaturePresent(41):
+                avx512 = True
+                isa = "AVX-512"
+        except Exception:
+            pass
+
+    if ram_gb == 0.0 and pathlib.Path("/proc/meminfo").exists():
+        txt = pathlib.Path("/proc/meminfo").read_text(errors="ignore")
+        m = re.search(r"^MemTotal:\s+(\d+)\s+kB", txt, re.M)
+        if m:
+            ram_gb = round(int(m.group(1)) / (1024 * 1024), 1)
+
+    p_cores = detect_p_cores()
+
+    if ram_gb > 0 and (ram_gb < 15 or (sys_name == "Darwin" and ram_gb < 20)):
+        tier = "Low-RAM (mmap experts + NVMe n-gram, 0 swap)"
+        deploy_args = ["--profile", "gsq3-hcq5", "--low-ram"]
+        expected = "25 to 42 tok/s (Apple Silicon pure CPU, 0 GPU)" if sys_name == "Darwin" else "13 to 31 tok/s (pure CPU, 0 GPU)"
+    elif ram_gb > 0 and ram_gb < 22:
+        tier = "16 GB RAM (GSQ3-HCQ5-F32R, 8k ctx, 0 swap)"
+        deploy_args = ["--profile", "gsq3-hcq5", "--ctx", "8192", "--cache-ram", "128"]
+        expected = "25 to 47 tok/s (pure CPU, 0 GPU)"
+    elif ram_gb > 0 and ram_gb < 28:
+        tier = "24 GB RAM (GSQ3-HCQ5-F32R, 16k ctx)"
+        deploy_args = ["--profile", "gsq3-hcq5", "--ctx", "16384", "--cache-ram", "256"]
+        expected = "20 to 45 tok/s (Apple Silicon pure CPU, 0 GPU)" if sys_name == "Darwin" else "25 to 55 tok/s (pure CPU, 0 GPU)"
+    else:
+        tier = "32 GB+ RAM (GSQ3-HCQ5-F32R, 32k ctx)"
+        deploy_args = ["--profile", "gsq3-hcq5"]
+        if sys_name == "Darwin":
+            expected = "45 to 61 tok/s (Apple Silicon pure CPU, 0 GPU)"
+        else:
+            expected = "45 to 85 tok/s (pure CPU, 0 GPU)" if avx512 else "31 to 71 tok/s (pure CPU, 0 GPU)"
+
+    return {
+        "os": sys_name,
+        "arch": arch,
+        "cpu": cpu,
+        "cores": cores,
+        "p_cores": p_cores,
+        "avx512": avx512,
+        "isa": isa,
+        "ram_gb": ram_gb,
+        "disk_gb": disk_gb,
+        "tier": tier,
+        "deploy_args": deploy_args,
+        "expected": expected,
+    }
+
+
+def _is_ik_llama_binary(path: str) -> bool:
+    try:
+        r = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=5)
+        txt = (r.stdout or "") + "\n" + (r.stderr or "")
+        return bool(
+            re.search(r"(?:^|\s)(?:--defer-ple|-dple)(?:\s|,|$)", txt)
+            and re.search(r"(?:^|\s)(?:--smart-expert-reduction|-ser)(?:\s|,|$)", txt)
+        )
+    except Exception:
+        return False
+
+
+def find_llama_server(override: str = "") -> str | None:
+    if override:
+        if os.path.isfile(override) and (platform.system() == "Windows" or os.access(override, os.X_OK)):
+            return override
+        sys.stderr.write(f"[qwen4] ERROR: --llama-bin not found or not executable: {override}\n")
+        sys.exit(1)
+    exe = ".exe" if platform.system() == "Windows" else ""
+    local_bin = str(REPO_ROOT / "bin" / f"llama-server{exe}")
+    user_bin = str(pathlib.Path.home() / ".local/share/qwen4-cpu/bin" / f"llama-server{exe}")
+    win_bin = str(pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "qwen4-cpu" / "bin" / "llama-server.exe") if os.environ.get("LOCALAPPDATA") else ""
+    for cand in (local_bin, win_bin, "/opt/qwen4/bin/llama-server", user_bin):
+        if cand and os.path.isfile(cand) and (platform.system() == "Windows" or os.access(cand, os.X_OK)):
+            return cand
+    # Only accept a PATH llama-server (e.g. Homebrew) if it actually is patched ik_llama.cpp
+    path_bin = shutil.which(f"llama-server{exe}") or shutil.which("llama-server") or ""
+    if path_bin and os.path.isfile(path_bin) and (platform.system() == "Windows" or os.access(path_bin, os.X_OK)) and _is_ik_llama_binary(path_bin):
+        return path_bin
+    return None
+
+
+def find_model(override: str = "") -> str | None:
+    if override:
+        if os.path.isfile(override):
+            return override
+        sys.stderr.write(f"[qwen4] ERROR: --model file not found: {override}\n")
+        sys.exit(1)
+    local_models = str(REPO_ROOT / "models")
+    user_models = str(pathlib.Path.home() / ".local/share/qwen4-cpu/models")
+    win_models = str(pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "qwen4-cpu" / "models") if os.environ.get("LOCALAPPDATA") else ""
+    for base in (local_models, win_models, "/opt/qwen4/models", user_models):
+        if not base:
+            continue
+        for pat in (
+            os.path.join(base, "Qwen4-GSQ3-HCQ5-F32R-00001-of-00002.gguf"),
+            os.path.join(base, "Qwen4-GSQ3-ActiveSlim-Pro-00001-of-00002.gguf"),
+            os.path.join(base, "*-00001-of-*.gguf"),
+            os.path.join(base, "*.gguf"),
+        ):
+            hits = sorted(glob.glob(pat))
+            if hits:
+                return hits[0]
+    return None
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    hw = detect_hardware()
+    srv = find_llama_server()
+    mdl = find_model()
+    p_note = f", {len(hw['p_cores'])} P-cores detected" if hw["p_cores"] else ""
+    print("\n  qwen4-cpu - Hardware Doctor (Zero GPU)")
+    print("  " + "-" * 52)
+    print(f"  CPU          : {hw['cpu']} ({hw['cores']} threads, {hw['isa']}{p_note})")
+    print(f"  RAM          : {hw['ram_gb']} GiB")
+    print(f"  Free Disk    : {hw['disk_gb']} GiB")
+    print(f"  Profile      : {hw['tier']}")
+    print(f"  Expected     : {hw['expected']}")
+    print(f"  llama-server : {srv or 'not installed yet'}")
+    print(f"  GGUF model   : {mdl or 'not downloaded yet'}")
+    print("  " + "-" * 52)
+    if srv and mdl:
+        print("  Ready! Launch with:  qwen4 start --open\n")
+    elif hw["os"] == "Windows":
+        print("  Install (prebuilt):  irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex")
+        print("  Or preview Web UI:   qwen4 start --open\n")
+    else:
+        print("  Install (prebuilt):  curl -fsSL https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.sh | bash")
+        print("  Or preview Web UI:   ./qwen4 start --open\n")
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    hw = detect_hardware()
+    deploy_sh = REPO_ROOT / "scripts" / "deploy_vps.sh"
+    cmd = ["bash", str(deploy_sh), *hw["deploy_args"], "--port", str(args.port)]
+    if args.api_key:
+        cmd.extend(["--api-key", args.api_key])
+    if args.full_vocab:
+        cmd.append("--full-vocab")
+    if args.no_webui:
+        cmd.append("--no-webui")
+
+    print(f"\n[qwen4] Detected {hw['cpu']} · {hw['ram_gb']} GiB RAM -> {hw['tier']}")
+    print(f"[qwen4] Expected throughput: {hw['expected']}")
+    print(f"[qwen4] Running: {' '.join(cmd)}\n")
+    if os.geteuid() != 0:
+        cmd = ["sudo", *cmd]
+    return subprocess.call(cmd)
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    hw = detect_hardware()
+    llama_bin = find_llama_server(args.llama_bin or "")
+    model_path = find_model(args.model or "")
+
+    low_ram = bool(args.low_ram) or (hw["ram_gb"] > 0 and (hw["ram_gb"] < 15 or (hw["os"] == "Darwin" and hw["ram_gb"] < 20)))
+    tight_16g = (not low_ram) and (hw["ram_gb"] > 0 and hw["ram_gb"] < 22)
+    mid_24g = (not low_ram) and (not tight_16g) and (hw["ram_gb"] > 0 and hw["ram_gb"] < 28)
+    ctx_size = args.ctx if args.ctx > 0 else (8192 if (low_ram or tight_16g) else (16384 if mid_24g else 32768))
+
+    procs: list[subprocess.Popen] = []
+
+    def _shutdown(*_a):
+        for p in reversed(procs):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    # Always launch Web Chat FIRST so browser gets immediate live loading progress or onboarding UI
+    web_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "webui" / "server.py"),
+        "--host", args.host,
+        "--port", str(args.port),
+        "--backend", f"http://127.0.0.1:{args.backend_port}",
+        "--model", "qwen4-35b-a3b",
+        "--ctx-size", str(ctx_size),
+    ]
+    if args.host in ("127.0.0.1", "localhost", "::1"):
+        web_cmd.append("--allow-custom-backend")
+    if args.api_key:
+        web_cmd.extend(["--api-key", args.api_key])
+
+    web_proc = subprocess.Popen(web_cmd)
+    procs.append(web_proc)
+
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"\n[qwen4] Web Chat ready at {url}")
+
+    llama_proc = None
+    if llama_bin and model_path:
+        env = os.environ.copy()
+        env["GOMP_SPINCOUNT"] = "300000"
+        if not args.gpu:
+            env["CUDA_VISIBLE_DEVICES"] = ""
+
+        # Attach shortlists automatically unless --full-vocab is requested
+        user_dir = str(pathlib.Path.home() / ".local/share/qwen4-cpu")
+        win_dir = str(pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "qwen4-cpu") if os.environ.get("LOCALAPPDATA") else ""
+        search_dirs = tuple(d for d in (str(REPO_ROOT), win_dir, "/opt/qwen4", user_dir, os.path.dirname(model_path)) if d)
+        if args.full_vocab:
+            env.pop("QWEN4_SHORTLIST_FILE", None)
+        elif "QWEN4_SHORTLIST_FILE" not in env:
+            for base_d in search_dirs:
+                p = os.path.join(base_d, "qwen4_sl_latin_pure.bin")
+                if os.path.isfile(p):
+                    env["QWEN4_SHORTLIST_FILE"] = p
+                    break
+        if "QWEN4_DRAFT_SHORTLIST_FILE" not in env:
+            for base_d in search_dirs:
+                p = os.path.join(base_d, "qwen4_sl_16k.bin")
+                if os.path.isfile(p):
+                    env["QWEN4_DRAFT_SHORTLIST_FILE"] = p
+                    break
+        env.setdefault("QWEN4_MTP_K", "2")
+
+        p_cores = hw["p_cores"] if (args.threads == 0 and not args.gpu) else []
+        use_taskset = bool(p_cores and shutil.which("taskset"))
+        if args.threads:
+            threads = args.threads
+        elif use_taskset:
+            threads = len(p_cores)
+        elif hw["os"] == "Darwin" and hw["cores"] >= 8:
+            # Leave 2 cores for macOS WindowServer/OS to eliminate scheduling jitter (benchmarked best on M5/M6)
+            threads = min(hw["cores"] - 2, 16)
+        else:
+            threads = max(4, min(hw["cores"], 16))
+
+        is_ik_engine = _is_ik_llama_binary(llama_bin)
+
+        llama_cmd: list[str] = []
+        if use_taskset:
+            llama_cmd.extend(["taskset", "-c", ",".join(str(c) for c in p_cores)])
+        llama_cmd.extend([
+            llama_bin,
+            "-m", model_path,
+            "--alias", "qwen4-35b-a3b",
+            "--host", "127.0.0.1",
+            "--port", str(args.backend_port),
+            "-ngl", "99" if args.gpu else "0",
+            "-t", str(threads),
+            "-c", str(ctx_size),
+            "-np", "1",
+            "-fa", "on",
+            "-ctk", "q8_0", "-ctv", "q8_0",
+        ])
+        if is_ik_engine:
+            if low_ram:
+                llama_cmd.extend(["-b", "512", "-ub", "512", "--cache-ram", "128", "-dple", "-dexp"])
+            elif tight_16g:
+                llama_cmd.extend(["-b", "512", "-ub", "512", "--cache-ram", "128", "-dple", "-rtr", "--no-mmap"])
+            elif mid_24g:
+                llama_cmd.extend(["-b", "1024", "-ub", "512", "--cache-ram", "256", "-dple", "-rtr", "--no-mmap"])
+            else:
+                llama_cmd.extend(["-b", "2048", "-ub", "1024", "--cache-ram", "512", "-dple", "-rtr", "--no-mmap"])
+            llama_cmd.extend([
+                "--ctx-checkpoints-interval", "512",
+                "-ser", "4,0.40",
+                "--spec-type", "suffix:n_max=8",
+                "--spec-type", "mtp:n_max=4,p_min=0.50",
+            ])
+        llama_cmd.extend([
+            "--jinja", "--reasoning", "auto", "--reasoning-format", "deepseek",
+            "--reasoning-effort", "low", "--reasoning-budget", "768",
+        ])
+        if args.api_key:
+            llama_cmd.extend(["--api-key", args.api_key])
+
+        engine_lbl = "qwen4-cpu" if is_ik_engine else "llama-server"
+        pin_lbl = f", P-cores pinned" if use_taskset else ""
+        mem_lbl = ", low-ram mmap" if low_ram else ""
+        mode_lbl = "GPU/Hybrid" if args.gpu else f"100% Pure CPU ({threads}t{pin_lbl}{mem_lbl}, 0 GPU, {engine_lbl})"
+        print(f"[qwen4] Starting {os.path.basename(model_path)} in {mode_lbl} on :{args.backend_port} (ctx={ctx_size})")
+        print(f"[qwen4] Open {url} to watch live RAM load progress + ETA (Ctrl+C to stop)\n")
+        llama_proc = subprocess.Popen(llama_cmd, env=env)
+        procs.append(llama_proc)
+    else:
+        print("[qwen4] No local llama-server/GGUF found: opened Web UI in guided Onboarding mode.")
+        print(f"[qwen4] Visit {url} to follow the 1-command setup or connect a remote VPS.\n")
+
+    if args.open:
+        time.sleep(0.5)
+        try:
+            is_wsl = (
+                platform.system() == "Linux"
+                and (
+                    "microsoft" in platform.release().lower()
+                    or os.path.exists("/proc/sys/fs/binfmt_misc/WSLInterop")
+                )
+            )
+            if is_wsl and shutil.which("wslview"):
+                subprocess.Popen(["wslview", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif is_wsl and shutil.which("cmd.exe"):
+                subprocess.Popen(["cmd.exe", "/c", "start", "", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                webbrowser.open(url)
+        except Exception:
+            pass
+
+    llama_warned = False
+    while True:
+        if web_proc.poll() is not None:
+            _shutdown()
+        if llama_proc is not None and not llama_warned and llama_proc.poll() is not None:
+            llama_warned = True
+            sys.stderr.write(f"[qwen4] WARNING: llama-server exited with code {llama_proc.returncode}\n")
+        time.sleep(0.5)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="qwen4", description="qwen4-cpu smart installer & launcher")
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("doctor", help="Inspect CPU/RAM/disk and recommend the optimal profile")
+
+    p_inst = sub.add_parser("install", help="1-command auto-configured Ubuntu/Linux install")
+    p_inst.add_argument("--port", type=int, default=8080)
+    p_inst.add_argument("--api-key", default="")
+    p_inst.add_argument("--full-vocab", action="store_true")
+    p_inst.add_argument("--no-webui", action="store_true")
+
+    p_start = sub.add_parser("start", help="Launch Web Chat + local Pure-CPU llama-server")
+    p_start.add_argument("--model", default="", help="Path to GGUF model (auto-detected if omitted)")
+    p_start.add_argument("--llama-bin", default="", help="Path to llama-server binary")
+    p_start.add_argument("--host", default="127.0.0.1")
+    p_start.add_argument("--port", type=int, default=8080)
+    p_start.add_argument("--backend-port", type=int, default=8081)
+    p_start.add_argument("--ctx", type=int, default=0, help="Context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB)")
+    p_start.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto, P-core aware on Intel hybrid)")
+    p_start.add_argument("--api-key", default="")
+    p_start.add_argument("--low-ram", action="store_true", help="8 GB Low-RAM mode (mmap experts on NVMe, 0 swap)")
+    p_start.add_argument("--full-vocab", action="store_true", help="Use full 248,320 vocabulary (CJK/Arabic/Emoji)")
+    p_start.add_argument("--gpu", action="store_true", help="Opt in to GPU offloading (default: 100%% pure CPU)")
+    p_start.add_argument("--open", action="store_true", help="Open Web Chat in default browser")
+
+    args = parser.parse_args()
+    if args.cmd == "doctor" or args.cmd is None:
+        return cmd_doctor(args)
+    if args.cmd == "install":
+        return cmd_install(args)
+    if args.cmd == "start":
+        return cmd_start(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
