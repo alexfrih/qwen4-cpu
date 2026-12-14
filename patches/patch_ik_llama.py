@@ -46,7 +46,8 @@ def _read(p: pathlib.Path) -> str:
 def _write(p: pathlib.Path, s: str) -> None:
     if p.exists() and p.read_text(encoding="utf-8") == s:
         return
-    p.write_text(s, encoding="utf-8", newline="\n")
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
+        f.write(s)
 
 
 # 1. src/llama-quantize.cpp: surgical COPY + --custom-q
@@ -400,15 +401,7 @@ if "qwen4_shortlist.h" not in q4src:
     q4src = q4src.replace(old_moe, new_moe, 1)
 
     old_call = "cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);"
-    parts = q4src.split(old_call)
-    assert len(parts) == 3, f"Expected 2 model.output sites, got {len(parts) - 1}"
-    draft_call = (
-        "if (ggml_tensor * sl_out = qwen4_shortlist_mm(ctx0, model.output, cur, true)) {\n"
-        "            cur = sl_out;\n"
-        "        } else {\n"
-        "            cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);\n"
-        "        }"
-    )
+    old_mtp_call = "cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);"
     tgt_call = (
         "if (ggml_tensor * sl_out = qwen4_shortlist_mm(ctx0, model.output, cur, false)) {\n"
         "        cur = sl_out;\n"
@@ -416,7 +409,28 @@ if "qwen4_shortlist.h" not in q4src:
         "        cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);\n"
         "    }"
     )
-    q4src = parts[0] + draft_call + parts[1] + tgt_call + parts[2]
+    if old_mtp_call in q4src:
+        assert q4src.count(old_mtp_call) == 1, f"Expected 1 mtp_output site, got {q4src.count(old_mtp_call)}"
+        assert q4src.count(old_call) == 1, f"Expected 1 model.output site, got {q4src.count(old_call)}"
+        draft_call_mtp = (
+            "if (ggml_tensor * sl_out = qwen4_shortlist_mm(ctx0, mtp_output, cur, true)) {\n"
+            "            cur = sl_out;\n"
+            "        } else {\n"
+            "            cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);\n"
+            "        }"
+        )
+        q4src = q4src.replace(old_mtp_call, draft_call_mtp, 1).replace(old_call, tgt_call, 1)
+    else:
+        parts = q4src.split(old_call)
+        assert len(parts) == 3, f"Expected 2 model.output sites, got {len(parts) - 1}"
+        draft_call = (
+            "if (ggml_tensor * sl_out = qwen4_shortlist_mm(ctx0, model.output, cur, true)) {\n"
+            "            cur = sl_out;\n"
+            "        } else {\n"
+            "            cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);\n"
+            "        }"
+        )
+        q4src = parts[0] + draft_call + parts[1] + tgt_call + parts[2]
     _write(q4_cpp, q4src)
     print("[5/9] Patched src/graphs/build_qwen4exp.cpp (16k MTP draft + QWEN4_MTP_K)")
 

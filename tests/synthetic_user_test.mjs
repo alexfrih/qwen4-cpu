@@ -349,7 +349,26 @@ async function maybeShot(page, name) {
 async function run() {
   const mock = await startMockLLM();
   const web = await startWebUI(mock.port);
-  const browser = await chromium.launch({ headless: true });
+  const launchOpts = { headless: true };
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    launchOpts.executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  } else if (!existsSync(chromium.executablePath())) {
+    for (const cand of [
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/google-chrome",
+      "/usr/bin/brave-browser",
+      "/opt/brave-origin-bin/brave",
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ]) {
+      if (existsSync(cand)) {
+        launchOpts.executablePath = cand;
+        break;
+      }
+    }
+  }
+  const browser = await chromium.launch(launchOpts);
 
   const consoleErrors = [];
   const pageErrors = [];
