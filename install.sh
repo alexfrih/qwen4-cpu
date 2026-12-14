@@ -20,6 +20,7 @@ LOW_RAM="${QWEN4_LOW_RAM:-auto}"
 SYSTEM_INSTALL="0"
 NO_START="0"
 SKIP_WEIGHTS="${QWEN4_SKIP_WEIGHTS:-0}"
+NO_REASONING="${QWEN4_NO_REASONING:-0}"
 INSTALL_DIR="${QWEN4_DIR:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -34,6 +35,7 @@ while [[ $# -gt 0 ]]; do
     --system) SYSTEM_INSTALL="1"; shift ;;
     --no-start) NO_START="1"; shift ;;
     --skip-weights) SKIP_WEIGHTS="1"; shift ;;
+    --no-reasoning) NO_REASONING="1"; shift ;;
     --dir) INSTALL_DIR="$2"; shift 2 ;;
     -h|--help)
       cat <<'HELP'
@@ -47,6 +49,7 @@ Options:
   --variant NAME      Model weights: base (Qwen4-35B-A3B) or swift (Swift-Qwen4-35B-A3B, -57% tokens on coding)
   --full-vocab        Use all 248,320 tokens (CJK/Arabic/Emoji; ~10% slower)
   --low-ram           Force 8 GB RAM mode (mmap experts on NVMe, 0 swap)
+  --no-reasoning      Disable thinking (-rea off). Prefer this for coding agents / tool APIs
   --system            Install to /opt/qwen4 with systemd services (requires root)
   --dir PATH          Custom install directory (default: ~/.local/share/qwen4-cpu)
   --no-start          Install & download weights without starting the server
@@ -437,7 +440,9 @@ if [[ "$SYSTEM_INSTALL" = "1" && "$OS" = "Linux" && "$(id -u)" = "0" && -d /etc/
   MEM_FLAGS="-dple -rtr --no-mmap"
   CTX="32768"
   BATCH_FLAGS="-b 2048 -ub 1024"
-  CACHE_RAM="512"
+  # 4096 MiB is a prefix-cache cap, not an allocation. 512 MiB cannot hold a ~69k-token
+  # agent prompt (~800 MiB q8_0 KV) and is tight even for the 32k default (~550 MiB KV).
+  CACHE_RAM="4096"
   if [[ "$LOW_RAM" = "1" ]]; then
     MEM_FLAGS="-dple -dexp"
     CTX="8192"
@@ -447,6 +452,10 @@ if [[ "$SYSTEM_INSTALL" = "1" && "$OS" = "Linux" && "$(id -u)" = "0" && -d /etc/
     CTX="8192"
     BATCH_FLAGS="-b 512 -ub 512"
     CACHE_RAM="128"
+  fi
+  REASONING_FLAGS="--jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768"
+  if [[ "$NO_REASONING" = "1" ]]; then
+    REASONING_FLAGS="--jinja -rea off"
   fi
   TGT_ENV="Environment=\"QWEN4_SHORTLIST_FILE=${INSTALL_DIR}/qwen4_sl_latin_pure.bin\""
   [[ "$FULL_VOCAB" = "1" ]] && TGT_ENV="# Full vocabulary enabled"
@@ -473,21 +482,24 @@ ${TGT_ENV}
 Environment="QWEN4_DRAFT_SHORTLIST_FILE=${INSTALL_DIR}/qwen4_sl_16k.bin"
 Environment="QWEN4_MTP_K=2"
 Environment="GOMP_SPINCOUNT=300000"
+Environment="OMP_WAIT_POLICY=ACTIVE"
+Environment="OMP_PROC_BIND=close"
 Environment="CUDA_VISIBLE_DEVICES="
 ExecStart=${INSTALL_DIR}/bin/llama-server \
   -m ${INSTALL_DIR}/models/${SHARD1_NAME} \
   --alias qwen4-35b-a3b \
   --host 127.0.0.1 --port ${BACKEND_PORT} ${API_FLAG} \
-  -ngl 0 -t ${CORES} -c ${CTX} -np 1 \
+  -ngl 0 -t ${CORES} -tb ${CORES} -c ${CTX} -np 1 \
   -fa on ${BATCH_FLAGS} \
   --cache-ram ${CACHE_RAM} --ctx-checkpoints-interval 512 \
   -ctk q8_0 -ctv q8_0 \
   ${MEM_FLAGS} \
   -ser 4,0.40 \
   --spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50 \
-  --jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768
+  ${REASONING_FLAGS}
 Restart=always
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -539,4 +551,5 @@ START_ARGS=(start --variant "$VARIANT" --host "$HOST" --port "$PORT" --backend-p
 [[ -n "$API_KEY" ]] && START_ARGS+=(--api-key "$API_KEY")
 [[ "$LOW_RAM" = "1" ]] && START_ARGS+=(--low-ram)
 [[ "$FULL_VOCAB" = "1" ]] && START_ARGS+=(--full-vocab)
+[[ "$NO_REASONING" = "1" ]] && START_ARGS+=(--no-reasoning)
 exec "$INSTALL_DIR/qwen4" "${START_ARGS[@]}"

@@ -87,7 +87,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 docker run -it --rm -p 127.0.0.1:8080:8080 -v qwen4-data:/data ghcr.io/alexfrih/qwen4-cpu:latest
 ```
 
-Bundles both portable `AVX2` and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`.
+Bundles both portable `AVX2` and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`, `-e REASONING=off`.
 
 ### 3. Remote Linux VPS (`systemd` or Zero-SSH `cloud-init`)
 
@@ -96,7 +96,7 @@ KEY="sk-$(openssl rand -hex 24)" && echo "API key: $KEY"
 curl -fsSL https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.sh | sudo bash -s -- --system --port 8080 --api-key "$KEY"
 ```
 
-Or paste [cloud-init.yml](cloud-init.yml) into **Cloud config / User data** when booting any Ubuntu 24.04 VPS (Hetzner, OVHcloud, Contabo, Netcup, DigitalOcean, HostHatch, Vultr): generates a random Bearer key in `/root/qwen4-api-key.txt` (`chmod 600`) and serves `:8080` automatically.
+Or paste [cloud-init.yml](cloud-init.yml) into **Cloud config / User data** when booting any Ubuntu 24.04 or 26.04 VPS (Hetzner, OVHcloud, Contabo, Netcup, DigitalOcean, HostHatch, Vultr; glibc >= 2.35): generates a random Bearer key in `/root/qwen4-api-key.txt` (`chmod 600`) and serves `:8080` automatically. Ubuntu 26.04 is the current VPS image that satisfies the prebuilt glibc requirement without fighting apt-managed Python packages.
 
 ### Platform Support
 
@@ -131,9 +131,12 @@ git clone https://github.com/alexfrih/qwen4-cpu.git && cd qwen4-cpu
 # Start on an existing local GGUF in 100% pure CPU mode + open Web Chat:
 ./qwen4 start --model /path/to/Qwen4-00001-of-00002.gguf --open
 
+# Coding-agent / tool API (no thinking tokens, 256k ctx on 32 GB):
+./qwen4 start --model /path/to/Qwen4-00001-of-00002.gguf --ctx 262144 --no-reasoning
+
 # Full from-source native LTO build + GSQ3-HCQ5-F32R conversion + systemd deploy:
 sudo bash scripts/deploy_vps.sh --profile gsq3-hcq5 --port 8080 --api-key "sk-$(openssl rand -hex 24)"
-# Optional flags: --variant swift (UkisAI Swift-Qwen4-35B-A3B, -57% tokens / 2.28x wall-clock speedup), --full-vocab (all 248k tokens), --low-ram (8 GB VPS), --ctx 8192 --cache-ram 128 (16 GB VPS)
+# Optional flags: --variant swift, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
 ```
 
 **Lean OpenCode v2.5+ config (~2k base context instead of 13k default):**
@@ -154,7 +157,7 @@ sudo bash scripts/deploy_vps.sh --profile gsq3-hcq5 --port 8080 --api-key "sk-$(
     "qwen4-vps": {
       "npm": "@ai-sdk/openai-compatible",
       "options": { "baseURL": "http://<your-vps-ip>:8080/v1", "apiKey": "<your-api-key>" },
-      "models": { "qwen4-35b-a3b": { "tool_call": true, "reasoning": true, "limit": { "context": 32768, "output": 8192 } } }
+      "models": { "qwen4-35b-a3b": { "tool_call": true, "reasoning": false, "limit": { "context": 262144, "output": 8192 } } }
     }
   }
 }
@@ -309,7 +312,7 @@ python3 benchmarks/code_eval.py --url http://127.0.0.1:8080/v1/chat/completions 
 1. **Non-Latin scripts & Emoji output (`LatinPure 142k` default shortlist):** CJK, Arabic, Cyrillic, Indic, Thai, and Emoji subwords are masked to `-1e9f` (English, French, Western European accents, Greek/math, and all code are 100% intact). Pass `--full-vocab` to `install.sh` / `qwen4 start` / `deploy_vps.sh`, `$env:QWEN4_FULL_VOCAB="1"` on Windows PowerShell, or `-e FULL_VOCAB=1` in Docker to restore all 248,320 tokens (`~10%` slower, `+117 MiB` RAM).
 2. **Hyper-Connection precision (`gsq3-hcq5` vs `gsq3-pro`):** Default `gsq3-hcq5` uses `Q5_0_R4` Hyper-Connections (`14.02 GiB` RSS, `10/10` Pass@2). Build with `scripts/deploy_vps.sh --profile gsq3-pro` if you prefer `Q8_0` (`+0.7 GiB` RAM).
 3. **Long-tail expert recall (`-ser 4,0.40`):** Skips weak secondary experts (`< 40%` of the top router score, always keeping >= 4). Unnoticeable on code, can slightly thin niche trivia or creative prose. Remove `-ser` for full 8/8 routing (`~20%` slower).
-4. **Context, prompt-eval speed & single-user slot (`-np 1`):** Default caps context at `32k` on >= 24 GB RAM (`8k` on 8–16 GB RAM, zero swap) and 1 active stream. On DDR4 AVX2 (`cx53`), cold prompt reading runs at **`135–165 tok/s`** (~60s once for a brand-new 10k-token file, then `~9 ms` prefix-cache restore), and decode slows at `13k–17k+` active context (`17–20 tok/s`). In `--low-ram` (`8 GB`), cold topic switches stall briefly (`~7.5 tok/s`) while waking cold experts from NVMe before warming back to `13+ tok/s`.
+4. **Context, prompt-eval speed & single-user slot (`-np 1`):** Default caps context at `32k` on >= 24 GB RAM (`8k` on 8–16 GB RAM, zero swap) and 1 active stream. Hybrid Qwen4 KV is cheap (main compute does not grow with `-c`), so **`128k–256k` is viable on 32 GB** for coding agents (`--ctx 262144 --cache-ram 4096 --no-reasoning`). The 32 GB preset now uses `--cache-ram 4096` (a cap, not an allocation): `512` cannot hold a ~69k-token agent prompt. A filled 16k+ prompt is already the decode bottleneck; the larger cap is not a speed win. On DDR4 AVX2 (`cx53`), cold prompt reading runs at **`135–165 tok/s`** (~60s once for a brand-new 10k-token file, then `~9 ms` prefix-cache restore), and decode slows at `13k–17k+` active context (`17–20 tok/s`). Generic KVM AVX2 guests without AVX-512 typically land in the **`20–35 tok/s`** short-decode band, not the `45–85 tok/s` AVX-512/DDR5 headline. In `--low-ram` (`8 GB`), cold topic switches stall briefly (`~7.5 tok/s`) while waking cold experts from NVMe before warming back to `13+ tok/s`. Use `--no-reasoning` / `-rea off` for coding-agent tool APIs so thinking tokens do not steal the slot.
 
 ---
 

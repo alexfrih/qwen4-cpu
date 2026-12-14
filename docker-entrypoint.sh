@@ -70,7 +70,7 @@ fi
 
 MEM_FLAGS=(-dple -rtr --no-mmap)
 BATCH_FLAGS=(-b 2048 -ub 1024)
-CACHE_RAM="512"
+CACHE_RAM="4096"
 DEFAULT_CTX="32768"
 if [[ "$LOW_RAM" = "1" ]]; then
   MEM_FLAGS=(-dple -dexp)
@@ -83,6 +83,9 @@ elif [[ "$RAM_GB" -lt 22 ]]; then
   DEFAULT_CTX="8192"
 fi
 [[ "$CTX" = "auto" ]] && CTX="$DEFAULT_CTX"
+if [[ "$CTX" -ge 65536 ]] && [[ "$CACHE_RAM" -lt 4096 ]]; then
+  CACHE_RAM="4096"
+fi
 
 echo "[qwen4-docker] ISA=${ISA} | Threads=${THREADS} | RAM=${RAM_GB} GiB | VARIANT=${VARIANT} | LOW_RAM=${LOW_RAM} | CTX=${CTX}"
 
@@ -242,6 +245,8 @@ PY
 
 export CUDA_VISIBLE_DEVICES=""
 export GOMP_SPINCOUNT=300000
+export OMP_WAIT_POLICY="${OMP_WAIT_POLICY:-ACTIVE}"
+export OMP_PROC_BIND="${OMP_PROC_BIND:-close}"
 export QWEN4_DRAFT_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_16k.bin"
 export QWEN4_MTP_K=2
 if [[ "$FULL_VOCAB" != "1" ]]; then
@@ -252,7 +257,7 @@ LLAMA_ARGS=(
   -m "$DATA_DIR/models/${SHARD1_NAME}"
   --alias qwen4-35b-a3b
   --host 127.0.0.1 --port "$BACKEND_PORT"
-  -ngl 0 -t "$THREADS" -c "$CTX" -np 1
+  -ngl 0 -t "$THREADS" -tb "$THREADS" -c "$CTX" -np 1
   -fa on "${BATCH_FLAGS[@]}"
   --cache-ram "$CACHE_RAM" --ctx-checkpoints-interval 512
   -ctk q8_0 -ctv q8_0
@@ -260,9 +265,12 @@ LLAMA_ARGS=(
   -ser 4,0.40
   --spec-type suffix:n_max=8
   --spec-type mtp:n_max=4,p_min=0.50
-  --jinja --reasoning auto --reasoning-format deepseek
-  --reasoning-effort low --reasoning-budget 768
 )
+if [[ "${REASONING:-auto}" = "off" || "${REASONING:-}" = "0" ]]; then
+  LLAMA_ARGS+=(--jinja -rea off)
+else
+  LLAMA_ARGS+=(--jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768)
+fi
 [[ -n "$API_KEY_FILE" ]] && LLAMA_ARGS+=(--api-key-file "$API_KEY_FILE")
 
 echo "[qwen4-docker] Starting Qwen4-35B-A3B on pure CPU (${ISA}, ${THREADS}t)..."

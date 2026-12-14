@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Reproducible 1-command Ubuntu 24.04 CPU VPS deployment for qwen4-cpu (Qwen4-35B-A3B, zero GPU)
+# Reproducible 1-command Ubuntu 24.04/26.04 CPU VPS deployment for qwen4-cpu (Qwen4-35B-A3B, zero GPU).
+# Prebuilt binaries need glibc >= 2.35 (24.04+). Ubuntu 26.04 is the current VPS image that
+# satisfies that and avoids pip-vs-apt huggingface_hub fights (download GGUF with aria2/curl).
 # Usage:
-#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--low-ram] [--full-vocab] [--no-webui]
+#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--low-ram] [--full-vocab] [--no-webui] [--no-reasoning]
 set -euo pipefail
 
 VARIANT="base"
@@ -11,10 +13,11 @@ BACKEND_PORT="8081"
 API_KEY=""
 THREADS="$(nproc)"
 CTX="32768"
-CACHE_RAM="1024"
+CACHE_RAM="4096"
 SER="4,0.40"
 LOW_RAM="0"
 FULL_VOCAB="0"
+NO_REASONING="0"
 WITH_WEBUI="1"
 INSTALL_DIR="/opt/qwen4"
 
@@ -30,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     --ser) SER="$2"; shift 2 ;;
     --low-ram) LOW_RAM="1"; shift ;;
     --full-vocab) FULL_VOCAB="1"; shift ;;
+    --no-reasoning) NO_REASONING="1"; shift ;;
     --no-webui) WITH_WEBUI="0"; shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
   esac
@@ -110,7 +114,12 @@ python3 "$SCRIPT_DIR/scripts/build_activeslim_pro.py" \
 echo "=== [5/5] Installing systemd service (qwen4.service + SOTA Web Chat) ==="
 API_FLAG=""
 if [ -n "$API_KEY" ]; then
-  API_FLAG="--api-key $API_KEY"
+  (umask 077; printf '%s\n' "$API_KEY" > "$INSTALL_DIR/.api_key")
+  API_FLAG="--api-key-file $INSTALL_DIR/.api_key"
+fi
+REASONING_FLAGS="--jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768"
+if [ "$NO_REASONING" = "1" ]; then
+  REASONING_FLAGS="--jinja -rea off"
 fi
 
 LLAMA_HOST="0.0.0.0"
@@ -132,12 +141,15 @@ if [ "$LOW_RAM" = "1" ]; then
   MEM_FLAGS="-dple -dexp"
   BATCH_FLAGS="-b 512 -ub 512"
   [ "$CTX" = "32768" ] && CTX="8192"
-  [ "$CACHE_RAM" = "1024" ] && CACHE_RAM="128"
+  [ "$CACHE_RAM" = "4096" ] && CACHE_RAM="128"
 elif [ "$HOST_RAM_GB" -lt 22 ] || [ "$CTX" -le 8192 ]; then
   # 16 GB zero-swap VPS mode: keeps total RSS cleanly under 14.3 GiB
   BATCH_FLAGS="-b 512 -ub 512"
   [ "$CTX" = "32768" ] && CTX="8192"
-  [ "$CACHE_RAM" = "1024" ] && CACHE_RAM="128"
+  [ "$CACHE_RAM" = "4096" ] && CACHE_RAM="128"
+fi
+if [ "$CTX" -ge 65536 ] && [ "$CACHE_RAM" -lt 4096 ]; then
+  CACHE_RAM="4096"
 fi
 
 TGT_SL_ENV="Environment=\"QWEN4_SHORTLIST_FILE=$INSTALL_DIR/qwen4_sl_latin_pure.bin\""
@@ -158,21 +170,24 @@ $TGT_SL_ENV
 Environment="QWEN4_DRAFT_SHORTLIST_FILE=$INSTALL_DIR/qwen4_sl_16k.bin"
 Environment="QWEN4_MTP_K=2"
 Environment="GOMP_SPINCOUNT=300000"
+Environment="OMP_WAIT_POLICY=ACTIVE"
+Environment="OMP_PROC_BIND=close"
 Environment="CUDA_VISIBLE_DEVICES="
 ExecStart=$INSTALL_DIR/bin/llama-server \
   -m ${OUT_PRE}-00001-of-00002.gguf \
   --alias qwen4-35b-a3b \
   --host $LLAMA_HOST --port $LLAMA_PORT $API_FLAG \
-  -ngl 0 -t $THREADS -c $CTX -np 1 \
+  -ngl 0 -t $THREADS -tb $THREADS -c $CTX -np 1 \
   -fa on $BATCH_FLAGS \
   --cache-ram $CACHE_RAM --ctx-checkpoints-interval 512 \
   -ctk q8_0 -ctv q8_0 \
   $MEM_FLAGS \
   -ser $SER \
   --spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50 \
-  --jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768
+  $REASONING_FLAGS
 Restart=always
 RestartSec=3
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

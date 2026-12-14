@@ -183,15 +183,19 @@ def detect_hardware() -> dict:
         expected = "25 to 47 tok/s (pure CPU, 0 GPU)"
     elif ram_gb > 0 and ram_gb < 28:
         tier = "24 GB RAM (GSQ3-HCQ5-F32R, 16k ctx)"
-        deploy_args = ["--profile", "gsq3-hcq5", "--ctx", "16384", "--cache-ram", "256"]
+        deploy_args = ["--profile", "gsq3-hcq5", "--ctx", "16384", "--cache-ram", "1024"]
         expected = "20 to 45 tok/s (Apple Silicon pure CPU, 0 GPU)" if sys_name == "Darwin" else "25 to 55 tok/s (pure CPU, 0 GPU)"
     else:
-        tier = "32 GB+ RAM (GSQ3-HCQ5-F32R, 32k ctx)"
-        deploy_args = ["--profile", "gsq3-hcq5"]
+        tier = "32 GB+ RAM (GSQ3-HCQ5-F32R, 32k ctx; 128k–256k ok for agents)"
+        deploy_args = ["--profile", "gsq3-hcq5", "--cache-ram", "4096"]
         if sys_name == "Darwin":
             expected = "45 to 61 tok/s (Apple Silicon pure CPU, 0 GPU)"
         else:
-            expected = "45 to 85 tok/s (pure CPU, 0 GPU)" if avx512 else "31 to 71 tok/s (pure CPU, 0 GPU)"
+            expected = (
+                "45 to 85 tok/s (AVX-512/DDR5, 0 GPU)"
+                if avx512
+                else "20 to 35 tok/s typical on AVX2 VPS guests (31 to 71 on strong AVX2 desktops, 0 GPU)"
+            )
 
     return {
         "os": sys_name,
@@ -302,6 +306,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     print(f"  Free Disk    : {hw['disk_gb']} GiB")
     print(f"  Profile      : {hw['tier']}")
     print(f"  Expected     : {hw['expected']}")
+    if hw["ram_gb"] >= 28:
+        print("  Agent notes  : --ctx 131072 or 262144, --cache-ram 4096, --no-reasoning")
     print(f"  llama-server : {srv or 'not installed yet'}")
     print(f"  GGUF model   : {mdl or 'not downloaded yet'}")
     print("  " + "-" * 52)
@@ -328,6 +334,8 @@ def cmd_install(args: argparse.Namespace) -> int:
         cmd.append("--full-vocab")
     if args.no_webui:
         cmd.append("--no-webui")
+    if getattr(args, "no_reasoning", False):
+        cmd.append("--no-reasoning")
 
     print(f"\n[qwen4] Detected {hw['cpu']} · {hw['ram_gb']} GiB RAM -> {hw['tier']}")
     print(f"[qwen4] Expected throughput: {hw['expected']}")
@@ -386,6 +394,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     if llama_bin and model_path:
         env = os.environ.copy()
         env["GOMP_SPINCOUNT"] = "300000"
+        env.setdefault("OMP_WAIT_POLICY", "ACTIVE")
+        env.setdefault("OMP_PROC_BIND", "close")
         if not args.gpu:
             env["CUDA_VISIBLE_DEVICES"] = ""
 
@@ -434,6 +444,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "--port", str(args.backend_port),
             "-ngl", "99" if args.gpu else "0",
             "-t", str(threads),
+            "-tb", str(threads),
             "-c", str(ctx_size),
             "-np", "1",
             "-fa", "on",
@@ -441,23 +452,37 @@ def cmd_start(args: argparse.Namespace) -> int:
         ])
         if is_ik_engine:
             if low_ram:
-                llama_cmd.extend(["-b", "512", "-ub", "512", "--cache-ram", "128", "-dple", "-dexp"])
+                batch = ["-b", "512", "-ub", "512"]
+                cache_ram = 128
+                mem = ["-dple", "-dexp"]
             elif tight_16g:
-                llama_cmd.extend(["-b", "512", "-ub", "512", "--cache-ram", "128", "-dple", "-rtr", "--no-mmap"])
+                batch = ["-b", "512", "-ub", "512"]
+                cache_ram = 128
+                mem = ["-dple", "-rtr", "--no-mmap"]
             elif mid_24g:
-                llama_cmd.extend(["-b", "1024", "-ub", "512", "--cache-ram", "256", "-dple", "-rtr", "--no-mmap"])
+                batch = ["-b", "1024", "-ub", "512"]
+                cache_ram = 1024
+                mem = ["-dple", "-rtr", "--no-mmap"]
             else:
-                llama_cmd.extend(["-b", "2048", "-ub", "1024", "--cache-ram", "512", "-dple", "-rtr", "--no-mmap"])
+                batch = ["-b", "2048", "-ub", "1024"]
+                cache_ram = 4096
+                mem = ["-dple", "-rtr", "--no-mmap"]
+            if ctx_size >= 65536:
+                cache_ram = max(cache_ram, 4096)
+            llama_cmd.extend([*batch, "--cache-ram", str(cache_ram), *mem])
             llama_cmd.extend([
                 "--ctx-checkpoints-interval", "512",
                 "-ser", "4,0.40",
                 "--spec-type", "suffix:n_max=8",
                 "--spec-type", "mtp:n_max=4,p_min=0.50",
             ])
-        llama_cmd.extend([
-            "--jinja", "--reasoning", "auto", "--reasoning-format", "deepseek",
-            "--reasoning-effort", "low", "--reasoning-budget", "768",
-        ])
+        if getattr(args, "no_reasoning", False):
+            llama_cmd.extend(["--jinja", "-rea", "off"])
+        else:
+            llama_cmd.extend([
+                "--jinja", "--reasoning", "auto", "--reasoning-format", "deepseek",
+                "--reasoning-effort", "low", "--reasoning-budget", "768",
+            ])
         if args.api_key:
             llama_cmd.extend(["--api-key", args.api_key])
 
@@ -513,6 +538,7 @@ def main() -> int:
     p_inst.add_argument("--api-key", default="")
     p_inst.add_argument("--full-vocab", action="store_true")
     p_inst.add_argument("--no-webui", action="store_true")
+    p_inst.add_argument("--no-reasoning", action="store_true", help="Disable thinking (-rea off) for coding agents / tool APIs")
     p_inst.add_argument("--variant", choices=["base", "swift"], default="base", help="Model weights: base (Qwen4-35B-A3B) or swift (ukisai Swift-Qwen4-35B-A3B, -57%% total tokens on CPU coding eval)")
 
     p_start = sub.add_parser("start", help="Launch Web Chat + local Pure-CPU llama-server")
@@ -522,11 +548,12 @@ def main() -> int:
     p_start.add_argument("--host", default="127.0.0.1")
     p_start.add_argument("--port", type=int, default=8080)
     p_start.add_argument("--backend-port", type=int, default=8081)
-    p_start.add_argument("--ctx", type=int, default=0, help="Context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB)")
+    p_start.add_argument("--ctx", type=int, default=0, help="Context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB; 128k–256k is viable on 32 GB)")
     p_start.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto, P-core aware on Intel hybrid)")
     p_start.add_argument("--api-key", default="")
     p_start.add_argument("--low-ram", action="store_true", help="8 GB Low-RAM mode (mmap experts on NVMe, 0 swap)")
     p_start.add_argument("--full-vocab", action="store_true", help="Use full 248,320 vocabulary (CJK/Arabic/Emoji)")
+    p_start.add_argument("--no-reasoning", action="store_true", help="Disable thinking (-rea off). Prefer this for coding agents / tool APIs")
     p_start.add_argument("--gpu", action="store_true", help="Opt in to GPU offloading (default: 100%% pure CPU)")
     p_start.add_argument("--open", action="store_true", help="Open Web Chat in default browser")
 
