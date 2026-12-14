@@ -40,7 +40,146 @@ import search as local_search  # noqa: E402
 
 _LOAD_LOCK = threading.Lock()
 _LOAD_STATE: dict[int, dict[str, float]] = {}
+_WIN_CMDLINE_CACHE: dict[int, list[str]] = {}
 _HOST_INFO_CACHE: dict[str, Any] | None = None
+
+
+def _win_find_llama_pids() -> list[int]:
+    """Return PIDs of running llama-server.exe processes via Win32 Toolhelp32 (<1 ms, no subprocess)."""
+    try:
+        import ctypes
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = ctypes.c_int
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        invalid = ctypes.c_void_p(-1).value
+        if not snap or snap == invalid:
+            return []
+        pids: list[int] = []
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == "llama-server.exe":
+                    pids.append(int(entry.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        return pids
+    except Exception:
+        return []
+
+
+def _win_process_rss_mb(pid: int) -> float | None:
+    """Read WorkingSetSize in MiB for a Windows PID via K32GetProcessMemoryInfo (<0.1 ms)."""
+    try:
+        import ctypes
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("PageFaultCount", ctypes.c_uint32),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.K32GetProcessMemoryInfo.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+            ctypes.c_uint32,
+        ]
+        k32.K32GetProcessMemoryInfo.restype = ctypes.c_int
+
+        handle = k32.OpenProcess(0x1000, 0, pid)
+        if not handle:
+            return None
+        try:
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            if k32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return pmc.WorkingSetSize / (1024.0 * 1024.0)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+    return None
+
+
+def _http_get_probe(
+    base: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    read_timeout: float = 2.5,
+    max_bytes: int = 128_000,
+) -> tuple[int, bytes]:
+    """Perform a short-timeout GET probe, using a crisp TCP connect timeout on local HTTP."""
+    parsed = urllib.parse.urlparse(base)
+    hdrs = dict(headers or {})
+    if parsed.scheme == "http" and (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1"):
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        # On Windows, connect() to a closed loopback port retries SYN for ~2s;
+        # a listening local server completes the kernel TCP handshake in <1 ms.
+        connect_timeout = 0.45 if platform.system() == "Windows" else min(1.0, read_timeout)
+        conn = http.client.HTTPConnection(host, port, timeout=connect_timeout)
+        try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            target = (parsed.path.rstrip("/") + path) or "/"
+            conn.request("GET", target, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.read(max_bytes)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    req = urllib.request.Request(f"{base}{path}", headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=read_timeout) as resp:
+            return resp.status, resp.read(max_bytes)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(max_bytes)
+        except Exception:
+            body = b""
+        return e.code, body
 
 
 def _detect_host_info() -> dict[str, Any]:
@@ -252,42 +391,61 @@ def _inspect_local_llama(base_url: str, is_loading: bool) -> dict[str, Any] | No
         except Exception:
             return None
     elif platform.system() == "Windows":
-        try:
-            ps_cmd = (
-                "Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" "
-                "| Select-Object ProcessId,WorkingSetSize,CommandLine | ConvertTo-Json -Compress"
-            )
-            raw_json = subprocess.check_output(
-                ["powershell", "-NoProfile", "-Command", ps_cmd],
-                text=True,
-                timeout=3,
-            ).strip()
-            if raw_json:
-                items = json.loads(raw_json)
-                if isinstance(items, dict):
-                    items = [items]
-                for item in items:
-                    cmdline = str(item.get("CommandLine") or "")
-                    if not cmdline:
-                        continue
-                    try:
-                        argv = shlex.split(cmdline, posix=False)
-                    except ValueError:
-                        argv = cmdline.split()
-                    argv = [a.strip('"') for a in argv]
-                    port_val = "8080"
-                    for i, tok in enumerate(argv):
-                        if tok in ("--port", "-p") and i + 1 < len(argv):
-                            port_val = argv[i + 1]
-                        elif tok.startswith("--port="):
-                            port_val = tok.split("=", 1)[1]
-                    if port_val == target_port:
-                        matched_pid = int(item.get("ProcessId") or 0)
-                        rss_mb = int(item.get("WorkingSetSize") or 0) / (1024.0 * 1024.0)
-                        matched_args = argv
-                        break
-        except Exception:
+        live_pids = _win_find_llama_pids()
+        live_set = set(live_pids)
+        with _LOAD_LOCK:
+            for stale_pid in list(_WIN_CMDLINE_CACHE):
+                if stale_pid not in live_set:
+                    del _WIN_CMDLINE_CACHE[stale_pid]
+            missing_pids = [p for p in live_pids if p not in _WIN_CMDLINE_CACHE]
+        if not live_pids:
             return None
+        rss_fallback: dict[int, float] = {}
+        if missing_pids:
+            try:
+                ps_cmd = (
+                    "Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\" "
+                    "| Select-Object ProcessId,WorkingSetSize,CommandLine | ConvertTo-Json -Compress"
+                )
+                raw_json = subprocess.check_output(
+                    ["powershell", "-NoProfile", "-Command", ps_cmd],
+                    text=True,
+                    timeout=3,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                ).strip()
+                if raw_json:
+                    items = json.loads(raw_json)
+                    if isinstance(items, dict):
+                        items = [items]
+                    with _LOAD_LOCK:
+                        for item in items:
+                            pid = int(item.get("ProcessId") or 0)
+                            cmdline = str(item.get("CommandLine") or "")
+                            if not pid or not cmdline:
+                                continue
+                            try:
+                                argv = shlex.split(cmdline, posix=False)
+                            except ValueError:
+                                argv = cmdline.split()
+                            _WIN_CMDLINE_CACHE[pid] = [a.strip('"') for a in argv]
+                            rss_fallback[pid] = int(item.get("WorkingSetSize") or 0) / (1024.0 * 1024.0)
+            except Exception:
+                pass
+        with _LOAD_LOCK:
+            candidates = [(pid, list(_WIN_CMDLINE_CACHE[pid])) for pid in live_pids if pid in _WIN_CMDLINE_CACHE]
+        for pid, argv in candidates:
+            port_val = "8080"
+            for i, tok in enumerate(argv):
+                if tok in ("--port", "-p") and i + 1 < len(argv):
+                    port_val = argv[i + 1]
+                elif tok.startswith("--port="):
+                    port_val = tok.split("=", 1)[1]
+            if port_val == target_port:
+                matched_pid = pid
+                win_rss = _win_process_rss_mb(pid)
+                rss_mb = win_rss if win_rss is not None else rss_fallback.get(pid, 0.0)
+                matched_args = argv
+                break
     else:
         return None
 
@@ -502,18 +660,20 @@ def _make_handler(cfg: AppConfig) -> type[BaseHTTPRequestHandler]:
             model_id = cfg.model
             connected = False
             loading = False
+            got_http_reply = False
             models: list[str] = []
             latency_ms = None
             ctx_size = cfg.ctx_size
             total_slots = 1
             t0 = time.monotonic()
+            hdrs = {"Accept": "application/json"}
+            if auth:
+                hdrs["Authorization"] = auth
             try:
-                hdrs = {"Accept": "application/json"}
-                if auth:
-                    hdrs["Authorization"] = auth
-                req = urllib.request.Request(f"{base}/v1/models", headers=hdrs)
-                with urllib.request.urlopen(req, timeout=2.5) as resp:
-                    data = json.loads(resp.read(128_000).decode("utf-8", "ignore"))
+                status, raw = _http_get_probe(base, "/v1/models", headers=hdrs, read_timeout=2.5)
+                got_http_reply = True
+                if status == 200:
+                    data = json.loads(raw.decode("utf-8", "ignore"))
                     latency_ms = int((time.monotonic() - t0) * 1000)
                     connected = True
                     for item in data.get("data", []):
@@ -522,32 +682,19 @@ def _make_handler(cfg: AppConfig) -> type[BaseHTTPRequestHandler]:
                             models.append(mid)
                     if models and not model_id:
                         model_id = models[0]
-            except urllib.error.HTTPError as e:
-                body = ""
-                try:
-                    body = e.read(4096).decode("utf-8", "ignore")
-                except Exception:
-                    pass
-                if e.code == 503 and "loading" in body.lower():
+                elif status == 503 and "loading" in raw[:4096].decode("utf-8", "ignore").lower():
                     loading = True
                     latency_ms = int((time.monotonic() - t0) * 1000)
             except Exception:
                 pass
 
-            if not connected and not loading:
+            if not connected and not loading and got_http_reply:
                 try:
-                    req = urllib.request.Request(f"{base}/health")
-                    with urllib.request.urlopen(req, timeout=2.0) as resp:
-                        if resp.status == 200:
-                            connected = True
-                            latency_ms = int((time.monotonic() - t0) * 1000)
-                except urllib.error.HTTPError as e:
-                    body = ""
-                    try:
-                        body = e.read(4096).decode("utf-8", "ignore")
-                    except Exception:
-                        pass
-                    if e.code == 503 and "loading" in body.lower():
+                    status, raw = _http_get_probe(base, "/health", headers=hdrs, read_timeout=2.0, max_bytes=32_000)
+                    if status == 200:
+                        connected = True
+                        latency_ms = int((time.monotonic() - t0) * 1000)
+                    elif status == 503 and "loading" in raw[:4096].decode("utf-8", "ignore").lower():
                         loading = True
                         latency_ms = int((time.monotonic() - t0) * 1000)
                 except Exception:
@@ -555,12 +702,9 @@ def _make_handler(cfg: AppConfig) -> type[BaseHTTPRequestHandler]:
 
             if connected:
                 try:
-                    hdrs = {"Accept": "application/json"}
-                    if auth:
-                        hdrs["Authorization"] = auth
-                    req = urllib.request.Request(f"{base}/props", headers=hdrs)
-                    with urllib.request.urlopen(req, timeout=1.5) as resp:
-                        props = json.loads(resp.read(64_000).decode("utf-8", "ignore"))
+                    status, raw = _http_get_probe(base, "/props", headers=hdrs, read_timeout=1.5, max_bytes=64_000)
+                    if status == 200:
+                        props = json.loads(raw.decode("utf-8", "ignore"))
                         n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
                         if isinstance(n_ctx, int) and n_ctx >= 1024:
                             ctx_size = n_ctx
@@ -593,14 +737,10 @@ def _make_handler(cfg: AppConfig) -> type[BaseHTTPRequestHandler]:
                 hdrs = {}
                 if auth:
                     hdrs["Authorization"] = auth
-                req = urllib.request.Request(f"{base}/health", headers=hdrs)
-                with urllib.request.urlopen(req, timeout=3.0) as resp:
-                    body = resp.read(32_000).decode("utf-8", "ignore")
-                    ms = int((time.monotonic() - t0) * 1000)
-                    self._send_json(200, {"ok": resp.status == 200, "status": resp.status, "latency_ms": ms, "detail": body[:200]})
-            except urllib.error.HTTPError as e:
+                status, raw = _http_get_probe(base, "/health", headers=hdrs, read_timeout=3.0, max_bytes=32_000)
+                body = raw.decode("utf-8", "ignore")
                 ms = int((time.monotonic() - t0) * 1000)
-                self._send_json(200, {"ok": False, "status": e.code, "latency_ms": ms, "detail": str(e)})
+                self._send_json(200, {"ok": status == 200, "status": status, "latency_ms": ms, "detail": body[:200]})
             except Exception as e:
                 ms = int((time.monotonic() - t0) * 1000)
                 self._send_json(200, {"ok": False, "status": 0, "latency_ms": ms, "detail": str(e)})

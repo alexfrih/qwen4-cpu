@@ -45,7 +45,7 @@ def is_latin_code_fr(b: bytes, include_math: bool = False) -> bool:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["draft", "code", "latin-pure"], default="draft",
-                    help="draft: compact 16k MTP/DFlash draft shortlist; code: compact 96k English/code/FR target shortlist (~108 MiB); latin-pure: 100% Latin/FR/Code/Math target shortlist (~142k)")
+                    help="draft: compact 16k MTP/DFlash draft shortlist; code: compact 96k English/code/FR target shortlist (~108 MiB); latin-pure: 100%% Latin/FR/Code/Math target shortlist (~142k)")
     ap.add_argument("--size", type=int, default=0, help="Shortlist size for draft (default 16384) or code (default 98304) mode (multiple of 32)")
     ap.add_argument("--tiktoken", default="tiktoken.model", help="Path to Qwen4 tiktoken.model (auto-downloaded if missing)")
     ap.add_argument("--output", default="qwen4_sl_16k.bin", help="Output binary shortlist file")
