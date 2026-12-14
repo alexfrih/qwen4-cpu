@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $RepoSlug    = if ($env:QWEN4_REPO)         { $env:QWEN4_REPO }         else { "alexfrih/qwen4-cpu" }
-$ReleaseTag  = if ($env:QWEN4_RELEASE)      { $env:QWEN4_RELEASE }      else { "v1.0.0" }
+$ReleaseTag  = if ($env:QWEN4_RELEASE)      { $env:QWEN4_RELEASE }      else { "v1.1.0" }
 $HfModelRepo = if ($env:QWEN4_HF_REPO)      { $env:QWEN4_HF_REPO }      else { "alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF" }
 $HfNgramRepo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 
@@ -128,9 +128,11 @@ function Verify-Sha256($FilePath, $ExpectedHash, $Label) {
 }
 
 $ExpectedHashes = @{
-    "qwen4-server-windows-x86_64-avx2.exe"   = "859e621133893be10c6e35b159a598160e15b5cea6863a45ee1bff78c6bba139"
-    "qwen4-server-windows-x86_64-avx512.exe" = "bef1d09820f9c544b0bc8ebf094db8944a2a61acdd8dcf52f20eda09164874ab"
-    "python-3.12.8-embed-amd64.zip"          = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
+    "v1.1.0:qwen4-server-windows-x86_64-avx2.exe"   = "7a1fdeed7a49091c4734c88f6b051cf0282e353ac8ba02c97a841072d8edea88"
+    "v1.1.0:qwen4-server-windows-x86_64-avx512.exe" = "b8693a3de3b0e9e0034e7b8efc02159a905d30b026fbb2dba6f3298270c8a4e0"
+    "v1.0.0:qwen4-server-windows-x86_64-avx2.exe"   = "859e621133893be10c6e35b159a598160e15b5cea6863a45ee1bff78c6bba139"
+    "v1.0.0:qwen4-server-windows-x86_64-avx512.exe" = "bef1d09820f9c544b0bc8ebf094db8944a2a61acdd8dcf52f20eda09164874ab"
+    "python-3.12.8-embed-amd64.zip"                 = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
 }
 
 try {
@@ -216,8 +218,9 @@ try {
         Invoke-CurlDownload "https://github.com/$RepoSlug/releases/download/$ReleaseTag/$AssetName" $SrvTmp
     }
 
-    if ($ReleaseTag -eq "v1.0.0" -and $ExpectedHashes[$AssetName] -notmatch "^__") {
-        Verify-Sha256 $SrvTmp $ExpectedHashes[$AssetName] $AssetName
+    $HashKey = "${ReleaseTag}:${AssetName}"
+    if ($ExpectedHashes.ContainsKey($HashKey)) {
+        Verify-Sha256 $SrvTmp $ExpectedHashes[$HashKey] $AssetName
     }
     $verProc = Start-Process -FilePath $SrvTmp -ArgumentList "--version" -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput (Join-Path $TmpDir "ver.out") `

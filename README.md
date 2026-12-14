@@ -29,7 +29,7 @@ Run Alibaba's 56.4B-parameter `Qwen4-35B-A3B` at **13 to 85 tok/s** on ordinary 
 
 - **Half the RAM (or a quarter):** `14.0 GiB` active RAM (`7.6 GiB` in `--low-ram` mode vs `29.3 GiB` stock `Q4_K_M`), with the `20.3 GiB` sparse n-gram table streamed from NVMe.
 - **Real coding speed:** **13.2 tok/s** on an 8 GB €8.49/mo VPS (`2.3x` faster than stock 4-core `Q4_K_M` in `1/4` the RAM), **35.3 to 45.6 tok/s** (**71.5** refactor, **10/10 Pass@2** executed code eval) on €29.49/mo 32 GB, up to **84.6 tok/s** on DDR5 AVX-512.
-- **Zero-friction setup:** Prebuilt `AVX2`/`AVX-512` binaries (`v1.0.0`) for Linux `x86_64` and standalone 0-DLL Windows `.exe`, auto-build on macOS Apple Silicon, pre-converted weights on Hugging Face, built-in Web Chat with zero-key local web search, and an OpenAI `/v1` API.
+- **Zero-friction setup:** Prebuilt `AVX2`/`AVX-512` binaries (`v1.1.0`) for Linux `x86_64` and standalone 0-DLL Windows `.exe`, auto-build on macOS Apple Silicon, pre-converted weights on Hugging Face, built-in Web Chat with zero-key local web search, and an OpenAI `/v1` API.
 
 ## Live 1x Demo (0% GPU, Hetzner `cpx42`)
 
@@ -63,7 +63,7 @@ irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex
 # $env:QWEN4_VARIANT="swift"; irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex
 ```
 
-Auto-detects RAM (`8 GB` / `16 GB` / `24 GB` / `32 GB+`), CPU ISA (`AVX-512`, `AVX2`, or Apple Silicon NEON), and Intel hybrid P-cores, fetches the SHA-256 verified engine ([GitHub Releases `v1.0.0`](https://github.com/alexfrih/qwen4-cpu/releases/tag/v1.0.0)) + pre-converted weights ([`alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF`](https://huggingface.co/alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF)), and opens Web Chat + OpenAI `/v1` API on `http://127.0.0.1:8080`.
+Auto-detects RAM (`8 GB` / `16 GB` / `24 GB` / `32 GB+`), CPU ISA (`AVX-512`, `AVX2`, or Apple Silicon NEON), and Intel hybrid P-cores, fetches the SHA-256 verified engine ([GitHub Releases `v1.1.0`](https://github.com/alexfrih/qwen4-cpu/releases/tag/v1.1.0)) + pre-converted weights ([`alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF`](https://huggingface.co/alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF)), and opens Web Chat + OpenAI `/v1` API on `http://127.0.0.1:8080`.
 *(Linux `x86_64` and Windows `x86_64`: 0s compile, zero external DLLs or Python pre-install needed. macOS Apple Silicon: run `brew install cmake` once for an automatic ~2m native build with macOS `-dple`/`-dexp` NVMe offloading enabled.)*
 
 **Once installed (relaunch anytime, check hardware, or call the API):**
@@ -105,7 +105,7 @@ Or paste [cloud-init.yml](cloud-init.yml) into **Cloud config / User data** when
 | **Linux `x86_64`** (PC, server, VPS) | `curl \| bash` or Docker | **No (0s)** | Native `x86_64` | Prebuilt `AVX2` + `AVX-512` (`glibc >= 2.35`), 2 MiB HugePages, Intel P-core auto-pinning |
 | **Windows 10/11 `x86_64`** | `irm ... \| iex`, Docker, or WSL2 | **No (0s)** | Native `.exe` (0 DLLs) | Standalone UCRT `.exe` (no Visual C++ Redistributable, auto-bundles Python 3.12 if missing); Docker & WSL2 also verified under strict `7.8 GB` / `15 GB` caps |
 | **macOS Apple Silicon** (M1-M6) | `curl \| bash` (`brew install cmake`) | ~2m auto | Native ARM64 CPU | Pure CPU NEON (`-DGGML_METAL=OFF`) + patched macOS `-dple`/`-dexp` NVMe offload (**`47.8–61.0 tok/s`** measured on M6); auto Low-RAM on <=16 GB Macs |
-| **Linux ARM64** (Ampere, Graviton, CAX) | `scripts/deploy_vps.sh` | ~60s source | Native ARM64 CPU | Source build (`v1.0.0` prebuilt binaries target `x86_64`) |
+| **Linux ARM64** (Ampere, Graviton, CAX) | `scripts/deploy_vps.sh` | ~60s source | Native ARM64 CPU | Source build (`v1.1.0` prebuilt binaries target `x86_64`) |
 
 All install paths include the zero-dependency **Web Chat** ([webui/server.py](webui/server.py)) with live `tok/s` / TTFT / cold-vs-warm prefix-cache telemetry, live RAM loading progress, and **zero-key local web search** ([webui/search.py](webui/search.py): Wikipedia, Hacker News, GitHub, StackOverflow, Google News RSS, MDN, Hugging Face, arXiv, plus optional `SEARXNG_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY`).
 

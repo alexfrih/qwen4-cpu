@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO_SLUG="${QWEN4_REPO:-alexfrih/qwen4-cpu}"
-RELEASE_TAG="${QWEN4_RELEASE:-v1.0.0}"
+RELEASE_TAG="${QWEN4_RELEASE:-v1.1.0}"
 HF_MODEL_REPO="${QWEN4_HF_REPO:-alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF}"
 HF_NGRAM_REPO="ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 
@@ -234,15 +234,26 @@ mv -f "$INSTALL_DIR/qwen4.new.$$" "$INSTALL_DIR/qwen4"
 verify_sha256() {
   local file="$1"
   local asset="$2"
-  [[ "$RELEASE_TAG" != "v1.0.0" ]] && return 0
   local expected=""
-  case "$asset" in
-    qwen4-server-linux-x86_64-avx2)   expected="b864b0bf1513cef41be4a2859970b4b2d8dc24e1feafa89d53489d5d4dc003b5" ;;
-    qwen4-server-linux-x86_64-avx512) expected="62699630456a95560f749bf00c98ad64999e853cf8af8fd536b148ebf57b9983" ;;
-    qwen4-cli-linux-x86_64-avx2)      expected="b5a8602a51c6e5f5488e5f1d16a4e93ecfda66a4dde2cb84ef30b99b06897883" ;;
-    qwen4-cli-linux-x86_64-avx512)    expected="619a410bcbe6b665d7bd37d7430d9e85288299c6f008454f7db6e3e93202afd3" ;;
-    *) return 0 ;;
-  esac
+  if [[ "$RELEASE_TAG" = "v1.1.0" ]]; then
+    case "$asset" in
+      qwen4-server-linux-x86_64-avx2)   expected="df72d66e85363e27367275583184496ac0609360f4a9295c125f3674a5710cd9" ;;
+      qwen4-server-linux-x86_64-avx512) expected="a2f5de8da1864da6ee8c36e4eb350ec8f9d1fc8d1787378b05a112d5603b5f80" ;;
+      qwen4-cli-linux-x86_64-avx2)      expected="327ed8c704db8771f238847067526771f0cf872603cd77d2b31fc237ff1afedc" ;;
+      qwen4-cli-linux-x86_64-avx512)    expected="d10e45d71af1b3b7513de37ba9529d61588b385a21650e4979d164121cfaa574" ;;
+      *) return 0 ;;
+    esac
+  elif [[ "$RELEASE_TAG" = "v1.0.0" ]]; then
+    case "$asset" in
+      qwen4-server-linux-x86_64-avx2)   expected="b864b0bf1513cef41be4a2859970b4b2d8dc24e1feafa89d53489d5d4dc003b5" ;;
+      qwen4-server-linux-x86_64-avx512) expected="62699630456a95560f749bf00c98ad64999e853cf8af8fd536b148ebf57b9983" ;;
+      qwen4-cli-linux-x86_64-avx2)      expected="b5a8602a51c6e5f5488e5f1d16a4e93ecfda66a4dde2cb84ef30b99b06897883" ;;
+      qwen4-cli-linux-x86_64-avx512)    expected="619a410bcbe6b665d7bd37d7430d9e85288299c6f008454f7db6e3e93202afd3" ;;
+      *) return 0 ;;
+    esac
+  else
+    return 0
+  fi
   local actual
   actual="$(python3 -c 'import hashlib,sys; h=hashlib.sha256(); f=open(sys.argv[1],"rb"); [h.update(c) for c in iter(lambda:f.read(1<<20),b"")]; print(h.hexdigest())' "$file")"
   if [[ "$actual" != "$expected" ]]; then
