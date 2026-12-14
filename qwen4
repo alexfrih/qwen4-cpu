@@ -325,9 +325,18 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 def cmd_install(args: argparse.Namespace) -> int:
     hw = detect_hardware()
     deploy_sh = REPO_ROOT / "scripts" / "deploy_vps.sh"
-    cmd = ["bash", str(deploy_sh), *hw["deploy_args"], "--port", str(args.port)]
+    deploy_args = list(hw["deploy_args"])
+    for flag, overridden in (("--ctx", bool(getattr(args, "ctx", 0))), ("--cache-ram", getattr(args, "cache_ram", None) is not None)):
+        if overridden and flag in deploy_args:
+            idx = deploy_args.index(flag)
+            del deploy_args[idx:idx + 2]
+    cmd = ["bash", str(deploy_sh), *deploy_args, "--port", str(args.port)]
     if getattr(args, "variant", "base") and args.variant != "base":
         cmd.extend(["--variant", args.variant])
+    if getattr(args, "ctx", 0):
+        cmd.extend(["--ctx", str(args.ctx)])
+    if getattr(args, "cache_ram", None) is not None:
+        cmd.extend(["--cache-ram", str(args.cache_ram)])
     if args.api_key:
         cmd.extend(["--api-key", args.api_key])
     if args.full_vocab:
@@ -467,7 +476,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                 batch = ["-b", "2048", "-ub", "1024"]
                 cache_ram = 4096
                 mem = ["-dple", "-rtr", "--no-mmap"]
-            if ctx_size >= 65536:
+            if getattr(args, "cache_ram", None) is not None:
+                cache_ram = args.cache_ram
+            elif ctx_size >= 65536:
                 cache_ram = max(cache_ram, 4096)
             llama_cmd.extend([*batch, "--cache-ram", str(cache_ram), *mem])
             llama_cmd.extend([
@@ -535,6 +546,8 @@ def main() -> int:
 
     p_inst = sub.add_parser("install", help="1-command auto-configured Ubuntu/Linux install")
     p_inst.add_argument("--port", type=int, default=8080)
+    p_inst.add_argument("--ctx", type=int, default=0, help="Context size override (0 = auto by RAM)")
+    p_inst.add_argument("--cache-ram", type=int, default=None, help="Prefix-cache RAM cap in MiB (default: auto by RAM)")
     p_inst.add_argument("--api-key", default="")
     p_inst.add_argument("--full-vocab", action="store_true")
     p_inst.add_argument("--no-webui", action="store_true")
@@ -549,6 +562,7 @@ def main() -> int:
     p_start.add_argument("--port", type=int, default=8080)
     p_start.add_argument("--backend-port", type=int, default=8081)
     p_start.add_argument("--ctx", type=int, default=0, help="Context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB; 128k–256k is viable on 32 GB)")
+    p_start.add_argument("--cache-ram", type=int, default=None, help="Prefix-cache RAM cap in MiB (default: auto; 128 on <=16 GB, 1024 on 24 GB, 4096 on >=28 GB or ctx >=64k)")
     p_start.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto, P-core aware on Intel hybrid)")
     p_start.add_argument("--api-key", default="")
     p_start.add_argument("--low-ram", action="store_true", help="8 GB Low-RAM mode (mmap experts on NVMe, 0 swap)")

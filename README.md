@@ -139,7 +139,7 @@ sudo bash scripts/deploy_vps.sh --profile gsq3-hcq5 --port 8080 --api-key "sk-$(
 # Optional flags: --variant swift, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
 ```
 
-**Lean OpenCode v2.5+ config (~2k base context instead of 13k default):**
+**Lean OpenCode v2.5+ config (~2k base context instead of 13k default; matches `--ctx 262144 --no-reasoning`, use `"reasoning": true` and `"context": 32768` on default installs):**
 
 ```jsonc
 {
