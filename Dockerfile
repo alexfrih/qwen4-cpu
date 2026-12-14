@@ -21,6 +21,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VARIANT=base \
     LOW_RAM=auto \
     FULL_VOCAB=0 \
+    CODE_VOCAB=0 \
+    PARALLEL=1 \
+    DRAFT_MODEL="" \
+    DFLASH_N_MAX=4 \
+    DFLASH_P_MIN=0.35 \
+    SPEC_AUTOTUNE=0 \
     CTX=auto \
     THREADS=auto \
     API_KEY="" \
@@ -38,6 +44,7 @@ RUN apt-get update -qq \
 WORKDIR /app
 
 COPY webui/ /app/webui/
+COPY scripts/make_shortlist.py /app/scripts/make_shortlist.py
 COPY assets/qwen4-cpu-mark.svg assets/how-it-works.png /app/assets/
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 

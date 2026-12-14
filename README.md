@@ -18,7 +18,7 @@
   <a href="#cheapest-pure-cpu-vps-picks">Cheapest VPSs</a> &nbsp;&middot;&nbsp;
   <a href="#10-task-executable-coding-eval-live-on-2949mo-cx53">10-Task Eval</a> &nbsp;&middot;&nbsp;
   <a href="#honest-trade-offs-vs-stock-bf16">Trade-Offs</a> &nbsp;&middot;&nbsp;
-  <a href="#architecture--the-9-csimd-patches">Architecture</a>
+  <a href="#architecture--the-11-csimd-patches">Architecture</a>
 </p>
 
 ---
@@ -87,7 +87,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 docker run -it --rm -p 127.0.0.1:8080:8080 -v qwen4-data:/data ghcr.io/alexfrih/qwen4-cpu:latest
 ```
 
-Bundles both portable `AVX2` and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`, `-e REASONING=off`.
+Bundles both portable `AVX2` and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e PARALLEL=4`, `-e CODE_VOCAB=1`, `-e SPEC_AUTOTUNE=1`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`, `-e REASONING=off`.
 
 ### 3. Remote Linux VPS (`systemd` or Zero-SSH `cloud-init`)
 
@@ -134,9 +134,15 @@ git clone https://github.com/alexfrih/qwen4-cpu.git && cd qwen4-cpu
 # Coding-agent / tool API (no thinking tokens, 256k ctx on 32 GB):
 ./qwen4 start --model /path/to/Qwen4-00001-of-00002.gguf --ctx 262144 --no-reasoning
 
+# Multi-user batched decode (4 concurrent streams x 8k ctx/slot = 32k total, omits spec automatically, -520 MiB RSS):
+./qwen4 start --parallel 4 --ctx 8192
+
+# Compact 96k English/code/FR target head (~108 MiB vs 156 MiB Latin-Pure) or 12k+ long-context autotune:
+./qwen4 start --code-vocab --spec-autotune
+
 # Full from-source native LTO build + GSQ3-HCQ5-F32R conversion + systemd deploy:
 sudo bash scripts/deploy_vps.sh --profile gsq3-hcq5 --port 8080 --api-key "sk-$(openssl rand -hex 24)"
-# Optional flags: --variant swift, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
+# Optional flags: --variant swift, --profile gsq3-hcq5-q8r (-67 MiB/tok Q8_0 routers), --parallel 4, --code-vocab, --spec-autotune, --draft-model PATH, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
 ```
 
 **Lean OpenCode v2.5+ config (~2k base context instead of 13k default; matches `--ctx 262144 --no-reasoning`, use `"reasoning": true` and `"context": 32768` on default installs):**
@@ -229,6 +235,18 @@ qwen4 start --variant swift --open
 
 Or build from source directly from [`ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) via `sudo bash scripts/deploy_vps.sh --variant swift --profile gsq3-hcq5`.
 
+### Multi-User Batching, Long Context & Prefill Measurements (`i9-12900K`, 0% GPU)
+
+Directly measured on local **Intel Core i9-12900K** (8 P-cores pinned, `38.6 GB/s` sustained DRAM read ceiling, `~1.55 GiB/tok` active traffic; raw JSON: [benchmarks/results/cpu_optimizations_i9_12900k.json](benchmarks/results/cpu_optimizations_i9_12900k.json)):
+
+| Mode / Optimization | Baseline | Measured Result | Notes |
+|---|---:|---:|---|
+| **Patch 11 (`iqk_fused_delta_net_rows`, AVX2 prefill)** | `114.4` (`llama-server` 3.3k) / `130.8` (`llama-cli` 3.5k) | **`129.8`** (**`+13.5%`**) / **`145.6 tok/s`** (**`+11.3%`**) | Numerically equivalent register-tiled AVX2+FMA DeltaNet prefill |
+| **Multi-user batching (`--parallel 4`, 4 concurrent streams)** | `26.92 tok/s` agg (`-np 1` spec, `28.53s` wall) | **`31.13 tok/s` agg** (**`+15.6%`**, `24.67s`, `10.0–10.2/user`) | Auto-omits `--spec-type` (`-520 MiB` RSS, zero queue wait) |
+| **Long-context 13.3k decode (`--spec-autotune`, `-c 24576`)** | `18.40 tok/s` (`suffix:8 + mtp:4`, `13.90 GiB`) | **`19.80 tok/s`** (**`+7.6%`**, `13.66 GiB`) | Single-stage MTP dynamic autotuner cuts wasted drafts |
+| **Footprint opt-ins (`gsq3-hcq5-q8r` + `--code-vocab` 96k)** | `18.70 tok/s` raw 1-tok (`F32R` + `142k`) | **`19.48` (`Q8R`) -> `20.03 tok/s`** (`Q8R+96k`, **`+7.1%`**) | `-67 MiB/tok` (`Q8_0` routers) + `-48 MiB/tok` (`96k` ASCII head) |
+| **Patched DFlash2 (`--draft-model`, Patch 10a+10b `p_min=0.35`)** | `14.54 / 17.38 / 20.60` (`p_min=0`) | **`17.18 / 18.45 / 25.25 tok/s`** (**`+6.2%` to `+22.6%`**) | Opt-in only (`+18.2%` chat, `+6.2%` code, `+22.6%` refactor): default `suffix:8+MTP` (`22.3 / 25.1 / 30.3`) stays faster on CPU |
+
 ---
 
 ## Cheapest Pure-CPU VPS Picks
@@ -312,25 +330,27 @@ python3 benchmarks/code_eval.py --url http://127.0.0.1:8080/v1/chat/completions 
 1. **Non-Latin scripts & Emoji output (`LatinPure 142k` default shortlist):** CJK, Arabic, Cyrillic, Indic, Thai, and Emoji subwords are masked to `-1e9f` (English, French, Western European accents, Greek/math, and all code are 100% intact). Pass `--full-vocab` to `install.sh` / `qwen4 start` / `deploy_vps.sh`, `$env:QWEN4_FULL_VOCAB="1"` on Windows PowerShell, or `-e FULL_VOCAB=1` in Docker to restore all 248,320 tokens (`~10%` slower, `+117 MiB` RAM).
 2. **Hyper-Connection precision (`gsq3-hcq5` vs `gsq3-pro`):** Default `gsq3-hcq5` uses `Q5_0_R4` Hyper-Connections (`14.02 GiB` RSS, `10/10` Pass@2). Build with `scripts/deploy_vps.sh --profile gsq3-pro` if you prefer `Q8_0` (`+0.7 GiB` RAM).
 3. **Long-tail expert recall (`-ser 4,0.40`):** Skips weak secondary experts (`< 40%` of the top router score, always keeping >= 4). Unnoticeable on code, can slightly thin niche trivia or creative prose. Remove `-ser` for full 8/8 routing (`~20%` slower).
-4. **Context, prompt-eval speed & single-user slot (`-np 1`):** Default caps context at `32k` on >= 24 GB RAM (`8k` on 8–16 GB RAM, zero swap) and 1 active stream. Hybrid Qwen4 KV is cheap (main compute does not grow with `-c`), so **`128k–256k` is viable on 32 GB** for coding agents (`--ctx 262144 --cache-ram 4096 --no-reasoning`). The 32 GB preset now uses `--cache-ram 4096` (a cap, not an allocation): `512` cannot hold a ~69k-token agent prompt. A filled 16k+ prompt is already the decode bottleneck; the larger cap is not a speed win. On DDR4 AVX2 (`cx53`), cold prompt reading runs at **`135–165 tok/s`** (~60s once for a brand-new 10k-token file, then `~9 ms` prefix-cache restore), and decode slows at `13k–17k+` active context (`17–20 tok/s`). Generic KVM AVX2 guests without AVX-512 typically land in the **`20–35 tok/s`** short-decode band, not the `45–85 tok/s` AVX-512/DDR5 headline. In `--low-ram` (`8 GB`), cold topic switches stall briefly (`~7.5 tok/s`) while waking cold experts from NVMe before warming back to `13+ tok/s`. Use `--no-reasoning` / `-rea off` for coding-agent tool APIs so thinking tokens do not steal the slot.
+4. **Context, prompt-eval speed & concurrency (`-np 1` vs `--parallel N`):** Default caps context at `32k` on >= 24 GB RAM (`8k` on 8–16 GB RAM, zero swap) and 1 active stream with `suffix:8 + mtp:4`. Pass `--parallel N` (or `-e PARALLEL=N` in Docker) for concurrent multi-user serving: `qwen4` automatically omits `--spec-type` (required by `ik_llama.cpp` for `-np > 1`), reducing RSS by `~520 MiB` and delivering `+15.6%` higher aggregate throughput on 4 concurrent requests (`31.13` vs `26.92 tok/s`) with zero queue wait. Pass `--code-vocab` (`98,304` rows, `108 MiB`, keeps all ASCII `< 98,304` including ```` ``` ```` + 4,096 French accented tokens, drops rarer European/Malay subwords above 98k) or `--spec-autotune` (single-stage MTP autotuner, `+7.6%` at 13.3k context) when optimizing for coding or long contexts. Hybrid Qwen4 KV is cheap (main compute does not grow with `-c`), so **`128k–256k` is viable on 32 GB** for coding agents (`--ctx 262144 --cache-ram 4096 --no-reasoning`). The 32 GB preset now uses `--cache-ram 4096` (a cap, not an allocation): `512` cannot hold a ~69k-token agent prompt. A filled 16k+ prompt is already the decode bottleneck; the larger cap is not a speed win. On DDR4 AVX2 (`cx53`), cold prompt reading runs at **`135–165 tok/s`** (~60s once for a brand-new 10k-token file, then `~9 ms` prefix-cache restore), and decode slows at `13k–17k+` active context (`17–20 tok/s`). Generic KVM AVX2 guests without AVX-512 typically land in the **`20–35 tok/s`** short-decode band, not the `45–85 tok/s` AVX-512/DDR5 headline. In `--low-ram` (`8 GB`), cold topic switches stall briefly (`~7.5 tok/s`) while waking cold experts from NVMe before warming back to `13+ tok/s`. Use `--no-reasoning` / `-rea off` for coding-agent tool APIs so thinking tokens do not steal the slot.
 
 ---
 
-## Architecture & The 9 C++/SIMD Patches
+## Architecture & The 11 C++/SIMD Patches
 
-All 9 patches live in a single reproducible script ([patches/patch_ik_llama.py](patches/patch_ik_llama.py)):
+All 11 patches live in a single reproducible script ([patches/patch_ik_llama.py](patches/patch_ik_llama.py)):
 
 | # | CPU Bottleneck | Patch | Effect |
 |---:|---|---|---|
-| 1 | 82% of per-token RAM reads come from the dense trunk | Surgical `COPY` + `--custom-q` (`llama-quantize.cpp`) | Keeps 256 GSQ3 experts + `F32` routers intact; repacks trunk to `Q4_0_R8` & `hc_*` to `Q5_0_R4` (`13.16 GiB`) |
+| 1 | 82% of per-token RAM reads come from the dense trunk | Surgical `COPY` + `--custom-q` (`llama-quantize.cpp`) | Keeps 256 GSQ3 experts + `F32` routers intact (or opt-in `gsq3-hcq5-q8r`); repacks trunk to `Q4_0_R8` & `hc_*` to `Q5_0_R4` (`13.16 GiB`) |
 | 2 | Running 8/8 experts on trivial syntax tokens | CPU `-ser` + `O(16*256)` partial top-k (`llama-build-context.cpp`, `ggml.c`) | 4 experts on easy tokens, 8 on hard ones (`16x` faster selection than bubble sort) |
 | 3 | DTLB thrashing across 3.4M 4 KB pages | Linux `MADV_HUGEPAGE` on `>= 2 MiB` buffers (`ggml-backend.cpp`) | Active weights sit in 2 MiB `AnonHugePages` |
 | 4 | Slow MTP drafting on full 248k head & 8 experts | Lossless `QWEN4_MTP_K=2` + `16k` draft shortlist (`qwen4_shortlist.h`, `build_qwen4exp.cpp`) | `15.16x` smaller draft head, `2.24x` faster drafting, 0% math drift |
 | 5 | Cold OpenMP spin-down across 40 MoE layers | `suffix:8 + mtp:4`, `-dple`, `Q8_0` KV, `GOMP_SPINCOUNT=300000` | Warm threads, 20.3 GiB n-gram on NVMe, `14.02 GiB` RSS |
 | 6 | ~1,935 cross-thread barriers per token | L1 stack quant + noop-skip lookahead + 1-tok MoE fast path + padded sync (`ggml.c`) | Eliminates ~480 internal barriers/token on decode & draft |
-| 7 | 220 paired tensors stuck un-repacked on `-dple` mmap | Promote `create_pair` parents to HugePage RAM + `MADV_DONTNEED` (`llama.cpp`) | Repacks 631 tensors (up from 411) to `Q4_0_R8` / `Q5_0_R4` / `Q8_0_R8` |
+| 7 | 220 paired tensors stuck un-repacked on `-dple` mmap | Promote `create_pair` parents to HugePage RAM + `MADV_DONTNEED` (`llama.cpp`) | Repacks 631+ tensors (up from 411) to `Q4_0_R8` / `Q5_0_R4` / `Q8_0_R8` |
 | 8 | Unfused Hyper-Connection elementwise ops | Fused AVX2/AVX-512 `qwen4_hc_combine_cb` + `qwen4_hc_scale_silu_cb` (`build_qwen4exp.cpp`) | Removes intermediate memory passes per layer |
 | 9 | Scalar AVX2 DeltaNet + L3-polluting checkpoints + 248k head + macOS `-dple`/`-dexp` disabled upstream | AVX2 DeltaNet + `_mm256/512_stream_ps` NT checkpoints + zero-pad `LatinPure 142k` + AVX-512 fallbacks + macOS `__APPLE__` `-dple`/`-dexp` `madvise` | Avoids RFO DRAM traffic & L3 eviction, `-117 MiB/tok` head bandwidth, cuts macOS RAM from `34.2 -> 14.5 GiB` (`10x` faster boot, `2.3x` faster decode) |
+| 10 | DFlash/DFlash2 breaks with target shortlists & over-drafts prose | `16k` `Q4_0_R8` draft shortlist (`build_dflash.cpp`) + `p_min` lattice early-stop (`speculative-dflash-impl.h`) | Fixes DFlash2 alongside `QWEN4_SHORTLIST_FILE`, cuts draft head `15.16x` (`18 MiB`), `+6.2%` to `+22.6%` DFlash2 speed via `p_min=0.35` (opt-in `--draft-model`) |
+| 11 | Scalar Pass-1 L1 spills & 6-op clamp in AVX2 DeltaNet prefill | Register-tiled AVX2+FMA `iqk_fused_delta_net_rows` (`iqk_mul_mat.cpp`) | Keeps `kRows=32` accumulators in 8 YMM regs; `+11.3%` to `+13.5%` faster 3k prefill on AVX2 (`114.4 -> 129.8 tok/s` server, `130.8 -> 145.6` CLI) |
 
 <details>
 <summary>View full inference pipeline diagram (<code>assets/architecture.png</code>)</summary>

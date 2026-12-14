@@ -10,10 +10,25 @@ HF_NGRAM_REPO="${HF_NGRAM_REPO:-ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF}"
 VARIANT="${VARIANT:-base}"
 LOW_RAM="${LOW_RAM:-auto}"
 FULL_VOCAB="${FULL_VOCAB:-0}"
+CODE_VOCAB="${CODE_VOCAB:-0}"
+PARALLEL="${PARALLEL:-1}"
+DRAFT_MODEL="${DRAFT_MODEL:-}"
+DFLASH_N_MAX="${DFLASH_N_MAX:-4}"
+DFLASH_P_MIN="${DFLASH_P_MIN:-0.35}"
+SPEC_AUTOTUNE="${SPEC_AUTOTUNE:-0}"
 CTX="${CTX:-auto}"
 THREADS="${THREADS:-auto}"
 API_KEY="${API_KEY:-}"
 ALLOW_CUSTOM_BACKEND="${ALLOW_CUSTOM_BACKEND:-0}"
+
+if ! [[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[qwen4-docker] ERROR: PARALLEL must be a positive integer (got '$PARALLEL')" >&2
+  exit 1
+fi
+if [[ -n "$DRAFT_MODEL" && ! -f "$DRAFT_MODEL" ]]; then
+  echo "[qwen4-docker] ERROR: DRAFT_MODEL file not found: $DRAFT_MODEL" >&2
+  exit 1
+fi
 
 case "$VARIANT" in
   base)  MODEL_PREFIX="Qwen4" ;;
@@ -82,12 +97,24 @@ elif [[ "$RAM_GB" -lt 22 ]]; then
   CACHE_RAM="128"
   DEFAULT_CTX="8192"
 fi
-[[ "$CTX" = "auto" ]] && CTX="$DEFAULT_CTX"
-if [[ "$CTX" -ge 65536 ]] && [[ "$CACHE_RAM" -lt 4096 ]]; then
+if [[ "$CTX" = "auto" ]]; then
+  if [[ "$PARALLEL" -gt 1 ]]; then
+    if [[ "$LOW_RAM" = "1" || "$RAM_GB" -lt 22 ]]; then
+      CTX="4096"
+    else
+      CTX="8192"
+    fi
+  else
+    CTX="$DEFAULT_CTX"
+  fi
+fi
+# CTX is per-slot context (advertised to Web UI); llama-server splits -c evenly across -np slots
+TOTAL_CTX="$(( CTX * PARALLEL ))"
+if [[ "$TOTAL_CTX" -ge 65536 ]] && [[ "$CACHE_RAM" -lt 4096 ]]; then
   CACHE_RAM="4096"
 fi
 
-echo "[qwen4-docker] ISA=${ISA} | Threads=${THREADS} | RAM=${RAM_GB} GiB | VARIANT=${VARIANT} | LOW_RAM=${LOW_RAM} | CTX=${CTX}"
+echo "[qwen4-docker] ISA=${ISA} | Threads=${THREADS} | RAM=${RAM_GB} GiB | VARIANT=${VARIANT} | LOW_RAM=${LOW_RAM} | CTX=${CTX}/slot (${TOTAL_CTX} total) | PARALLEL=${PARALLEL}"
 
 # Start Web Chat immediately so browser gets live status while weights download/load
 WEB_ARGS=(
@@ -250,22 +277,51 @@ export OMP_PROC_BIND="${OMP_PROC_BIND:-close}"
 export QWEN4_DRAFT_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_16k.bin"
 export QWEN4_MTP_K=2
 if [[ "$FULL_VOCAB" != "1" ]]; then
-  export QWEN4_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_latin_pure.bin"
+  if [[ "$CODE_VOCAB" = "1" ]]; then
+    if [[ ! -f "$DATA_DIR/qwen4_sl_code_96k.bin" && -f /app/scripts/make_shortlist.py ]]; then
+      python3 /app/scripts/make_shortlist.py --mode code --size 98304 \
+        --tiktoken "$DATA_DIR/tiktoken.model" --output "$DATA_DIR/qwen4_sl_code_96k.bin" || true
+    fi
+    if [[ -f "$DATA_DIR/qwen4_sl_code_96k.bin" ]]; then
+      export QWEN4_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_code_96k.bin"
+    else
+      export QWEN4_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_latin_pure.bin"
+    fi
+  else
+    export QWEN4_SHORTLIST_FILE="$DATA_DIR/qwen4_sl_latin_pure.bin"
+  fi
 fi
 
 LLAMA_ARGS=(
   -m "$DATA_DIR/models/${SHARD1_NAME}"
   --alias qwen4-35b-a3b
   --host 127.0.0.1 --port "$BACKEND_PORT"
-  -ngl 0 -t "$THREADS" -tb "$THREADS" -c "$CTX" -np 1
+  -ngl 0 -t "$THREADS" -tb "$THREADS" -c "$TOTAL_CTX" -np "$PARALLEL"
   -fa on "${BATCH_FLAGS[@]}"
   --cache-ram "$CACHE_RAM" --ctx-checkpoints-interval 512
   -ctk q8_0 -ctv q8_0
   "${MEM_FLAGS[@]}"
   -ser 4,0.40
-  --spec-type suffix:n_max=8
-  --spec-type mtp:n_max=4,p_min=0.50
 )
+# ik_llama.cpp restricts speculative decoding to -np 1; omit --spec-type cleanly when PARALLEL > 1
+if [[ "$PARALLEL" -gt 1 ]]; then
+  if [[ -n "$DRAFT_MODEL" || "$SPEC_AUTOTUNE" = "1" ]]; then
+    echo "[qwen4-docker] NOTE: disabling speculative decoding (DRAFT_MODEL/SPEC_AUTOTUNE) because PARALLEL=${PARALLEL} uses batched multi-slot decode"
+  fi
+else
+  if [[ -n "$DRAFT_MODEL" ]]; then
+    if [[ "$DFLASH_P_MIN" != "0" && "$DFLASH_P_MIN" != "0.0" ]]; then
+      LLAMA_ARGS+=(--model-draft "$DRAFT_MODEL" --spec-type "dflash:n_max=${DFLASH_N_MAX},p_min=${DFLASH_P_MIN}")
+    else
+      LLAMA_ARGS+=(--model-draft "$DRAFT_MODEL" --spec-type "dflash:n_max=${DFLASH_N_MAX}")
+    fi
+    [[ "$SPEC_AUTOTUNE" = "1" ]] && LLAMA_ARGS+=(--spec-autotune)
+  elif [[ "$SPEC_AUTOTUNE" = "1" ]]; then
+    LLAMA_ARGS+=(--spec-type mtp:n_max=4,p_min=0.50 --spec-autotune)
+  else
+    LLAMA_ARGS+=(--spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50)
+  fi
+fi
 if [[ "${REASONING:-auto}" = "off" || "${REASONING:-}" = "0" ]]; then
   LLAMA_ARGS+=(--jinja -rea off)
 else

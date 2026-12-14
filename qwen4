@@ -101,6 +101,7 @@ def detect_hardware() -> dict:
     cpu = platform.processor() or arch
     cores = os.cpu_count() or 4
     avx512 = False
+    avx_vnni = False
     isa = "ARM64 (NEON)" if arch in ("arm64", "aarch64") else "AVX2"
     ram_gb = 0.0
     disk_gb = round(shutil.disk_usage(REPO_ROOT).free / (1024**3), 1)
@@ -118,7 +119,15 @@ def detect_hardware() -> dict:
                 and bool(flags & {"avx512_vnni", "avx512vnni"})
                 and bool(flags & {"avx512_vbmi", "avx512vbmi"})
             )
-            isa = "AVX-512" if avx512 else ("AVX2" if "avx2" in flags else arch)
+            avx_vnni = bool(flags & {"avx_vnni", "avxvnni"})
+            if avx512:
+                isa = "AVX-512"
+            elif "avx2" in flags and avx_vnni:
+                isa = "AVX2 + VNNI"
+            elif "avx2" in flags:
+                isa = "AVX2"
+            else:
+                isa = arch
     elif sys_name == "Darwin":
         try:
             brand = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2).strip()
@@ -204,6 +213,7 @@ def detect_hardware() -> dict:
         "cores": cores,
         "p_cores": p_cores,
         "avx512": avx512,
+        "avx_vnni": avx_vnni,
         "isa": isa,
         "ram_gb": ram_gb,
         "disk_gb": disk_gb,
@@ -263,6 +273,7 @@ def find_model(override: str = "", variant: str = "auto") -> str | None:
     )
     base_pats = (
         "Qwen4-GSQ3-HCQ5-F32R-00001-of-00002.gguf",
+        "Qwen4-GSQ3-HCQ5-Q8R-00001-of-00002.gguf",
         "Qwen4-GSQ3-ActiveSlim-Pro-00001-of-00002.gguf",
         "Qwen4-GSQ2-ActiveSlim-Pro-00001-of-00002.gguf",
         "Qwen4-*-00001-of-*.gguf",
@@ -341,6 +352,20 @@ def cmd_install(args: argparse.Namespace) -> int:
         cmd.extend(["--api-key", args.api_key])
     if args.full_vocab:
         cmd.append("--full-vocab")
+    if getattr(args, "code_vocab", False):
+        cmd.append("--code-vocab")
+    if getattr(args, "parallel", 1) > 1:
+        cmd.extend(["--parallel", str(args.parallel)])
+    if getattr(args, "draft_model", ""):
+        cmd.extend(["--draft-model", args.draft_model])
+    if getattr(args, "spec_autotune", False):
+        cmd.append("--spec-autotune")
+    if getattr(args, "profile", ""):
+        if "--profile" in cmd:
+            idx = cmd.index("--profile")
+            cmd[idx + 1] = args.profile
+        else:
+            cmd.extend(["--profile", args.profile])
     if args.no_webui:
         cmd.append("--no-webui")
     if getattr(args, "no_reasoning", False):
@@ -358,11 +383,23 @@ def cmd_start(args: argparse.Namespace) -> int:
     hw = detect_hardware()
     llama_bin = find_llama_server(args.llama_bin or "")
     model_path = find_model(args.model or "", getattr(args, "variant", ""))
+    draft_model = (getattr(args, "draft_model", "") or "").strip()
+    if draft_model and not os.path.isfile(draft_model):
+        sys.stderr.write(f"[qwen4] ERROR: --draft-model file not found: {draft_model}\n")
+        return 1
 
+    parallel_slots = max(1, int(getattr(args, "parallel", 1) or 1))
     low_ram = bool(args.low_ram) or (hw["ram_gb"] > 0 and (hw["ram_gb"] < 15 or (hw["os"] == "Darwin" and hw["ram_gb"] < 20)))
     tight_16g = (not low_ram) and (hw["ram_gb"] > 0 and hw["ram_gb"] < 22)
     mid_24g = (not low_ram) and (not tight_16g) and (hw["ram_gb"] > 0 and hw["ram_gb"] < 28)
-    ctx_size = args.ctx if args.ctx > 0 else (8192 if (low_ram or tight_16g) else (16384 if mid_24g else 32768))
+    if args.ctx > 0:
+        slot_ctx = args.ctx
+    elif parallel_slots > 1:
+        # Per-slot context; llama-server splits -c evenly across -np slots so backend gets slot_ctx * parallel_slots
+        slot_ctx = 4096 if (low_ram or tight_16g) else 8192
+    else:
+        slot_ctx = 8192 if (low_ram or tight_16g) else (16384 if mid_24g else 32768)
+    total_ctx = slot_ctx * parallel_slots
 
     procs: list[subprocess.Popen] = []
 
@@ -386,7 +423,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         "--port", str(args.port),
         "--backend", f"http://127.0.0.1:{args.backend_port}",
         "--model", "qwen4-35b-a3b",
-        "--ctx-size", str(ctx_size),
+        "--ctx-size", str(slot_ctx),
     ]
     if args.host in ("127.0.0.1", "localhost", "::1"):
         web_cmd.append("--allow-custom-backend")
@@ -412,8 +449,44 @@ def cmd_start(args: argparse.Namespace) -> int:
         user_dir = str(pathlib.Path.home() / ".local/share/qwen4-cpu")
         win_dir = str(pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "qwen4-cpu") if os.environ.get("LOCALAPPDATA") else ""
         search_dirs = tuple(d for d in (str(REPO_ROOT), win_dir, "/opt/qwen4", user_dir, os.path.dirname(model_path)) if d)
+        code_vocab = bool(getattr(args, "code_vocab", False))
         if args.full_vocab:
             env.pop("QWEN4_SHORTLIST_FILE", None)
+        elif code_vocab:
+            sl_path = ""
+            for base_d in search_dirs:
+                p = os.path.join(base_d, "qwen4_sl_code_96k.bin")
+                if os.path.isfile(p):
+                    sl_path = p
+                    break
+            if not sl_path:
+                make_sl = REPO_ROOT / "scripts" / "make_shortlist.py"
+                if make_sl.is_file():
+                    tk = ""
+                    for base_d in search_dirs:
+                        cand_tk = os.path.join(base_d, "tiktoken.model")
+                        if os.path.isfile(cand_tk):
+                            tk = cand_tk
+                            break
+                    out_dir = user_dir if os.path.isdir(user_dir) else str(REPO_ROOT)
+                    out_sl = os.path.join(out_dir, "qwen4_sl_code_96k.bin")
+                    tk_arg = tk or os.path.join(out_dir, "tiktoken.model")
+                    try:
+                        subprocess.run(
+                            [sys.executable, str(make_sl), "--mode", "code", "--size", "98304", "--tiktoken", tk_arg, "--output", out_sl],
+                            check=True,
+                        )
+                        sl_path = out_sl
+                    except Exception as exc:
+                        sys.stderr.write(f"[qwen4] WARNING: failed to build qwen4_sl_code_96k.bin ({exc}); falling back to latin-pure\n")
+            if sl_path:
+                env["QWEN4_SHORTLIST_FILE"] = sl_path
+            else:
+                for base_d in search_dirs:
+                    p = os.path.join(base_d, "qwen4_sl_latin_pure.bin")
+                    if os.path.isfile(p):
+                        env["QWEN4_SHORTLIST_FILE"] = p
+                        break
         elif "QWEN4_SHORTLIST_FILE" not in env:
             for base_d in search_dirs:
                 p = os.path.join(base_d, "qwen4_sl_latin_pure.bin")
@@ -454,8 +527,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             "-ngl", "99" if args.gpu else "0",
             "-t", str(threads),
             "-tb", str(threads),
-            "-c", str(ctx_size),
-            "-np", "1",
+            "-c", str(total_ctx),
+            "-np", str(parallel_slots),
             "-fa", "on",
             "-ctk", "q8_0", "-ctv", "q8_0",
         ])
@@ -478,15 +551,31 @@ def cmd_start(args: argparse.Namespace) -> int:
                 mem = ["-dple", "-rtr", "--no-mmap"]
             if getattr(args, "cache_ram", None) is not None:
                 cache_ram = args.cache_ram
-            elif ctx_size >= 65536:
+            elif total_ctx >= 65536:
                 cache_ram = max(cache_ram, 4096)
             llama_cmd.extend([*batch, "--cache-ram", str(cache_ram), *mem])
             llama_cmd.extend([
                 "--ctx-checkpoints-interval", "512",
                 "-ser", "4,0.40",
-                "--spec-type", "suffix:n_max=8",
-                "--spec-type", "mtp:n_max=4,p_min=0.50",
             ])
+            # ik_llama.cpp restricts speculative decoding to -np 1; omit --spec-type cleanly when --parallel > 1
+            if parallel_slots > 1:
+                if draft_model or getattr(args, "spec_autotune", False):
+                    sys.stderr.write("[qwen4] NOTE: disabling speculative decoding because --parallel > 1 uses batched multi-slot decode\n")
+            elif draft_model:
+                df_n = max(1, int(getattr(args, "dflash_n_max", 4) or 4))
+                df_p = float(getattr(args, "dflash_p_min", 0.35) or 0.0)
+                spec_arg = f"dflash:n_max={df_n},p_min={df_p:.2f}" if df_p > 0.0 else f"dflash:n_max={df_n}"
+                llama_cmd.extend(["--model-draft", draft_model, "--spec-type", spec_arg])
+                if getattr(args, "spec_autotune", False):
+                    llama_cmd.append("--spec-autotune")
+            elif getattr(args, "spec_autotune", False):
+                llama_cmd.extend(["--spec-type", "mtp:n_max=4,p_min=0.50", "--spec-autotune"])
+            else:
+                llama_cmd.extend([
+                    "--spec-type", "suffix:n_max=8",
+                    "--spec-type", "mtp:n_max=4,p_min=0.50",
+                ])
         if getattr(args, "no_reasoning", False):
             llama_cmd.extend(["--jinja", "-rea", "off"])
         else:
@@ -498,10 +587,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             llama_cmd.extend(["--api-key", args.api_key])
 
         engine_lbl = "qwen4-cpu" if is_ik_engine else "llama-server"
-        pin_lbl = f", P-cores pinned" if use_taskset else ""
+        pin_lbl = ", P-cores pinned" if use_taskset else ""
         mem_lbl = ", low-ram mmap" if low_ram else ""
-        mode_lbl = "GPU/Hybrid" if args.gpu else f"100% Pure CPU ({threads}t{pin_lbl}{mem_lbl}, 0 GPU, {engine_lbl})"
-        print(f"[qwen4] Starting {os.path.basename(model_path)} in {mode_lbl} on :{args.backend_port} (ctx={ctx_size})")
+        np_lbl = f", np={parallel_slots} batched" if parallel_slots > 1 else ""
+        mode_lbl = "GPU/Hybrid" if args.gpu else f"100% Pure CPU ({threads}t{pin_lbl}{mem_lbl}{np_lbl}, 0 GPU, {engine_lbl})"
+        ctx_lbl = f"ctx={slot_ctx}/slot, {total_ctx} total" if parallel_slots > 1 else f"ctx={slot_ctx}"
+        print(f"[qwen4] Starting {os.path.basename(model_path)} in {mode_lbl} on :{args.backend_port} ({ctx_lbl})")
         print(f"[qwen4] Open {url} to watch live RAM load progress + ETA (Ctrl+C to stop)\n")
         llama_proc = subprocess.Popen(llama_cmd, env=env)
         procs.append(llama_proc)
@@ -550,6 +641,11 @@ def main() -> int:
     p_inst.add_argument("--cache-ram", type=int, default=None, help="Prefix-cache RAM cap in MiB (default: auto by RAM)")
     p_inst.add_argument("--api-key", default="")
     p_inst.add_argument("--full-vocab", action="store_true")
+    p_inst.add_argument("--code-vocab", action="store_true", help="Use compact 96k English/code/FR target shortlist (~108 MiB vs 156 MiB Latin-Pure)")
+    p_inst.add_argument("--parallel", type=int, default=1, help="Concurrent decode slots (-np N); >1 enables batched multi-user throughput (disables speculation)")
+    p_inst.add_argument("--draft-model", default="", help="Optional DFlash/DFlash2 GGUF draft model path (single-slot opt-in)")
+    p_inst.add_argument("--spec-autotune", action="store_true", help="Enable single-stage MTP dynamic autotuning (useful at 12k+ long context)")
+    p_inst.add_argument("--profile", choices=["", "gsq3-hcq5", "gsq3-hcq5-q8r", "gsq3-pro", "gsq2-pro", "gsq3-compact"], default="", help="Optional quant profile override (default: gsq3-hcq5)")
     p_inst.add_argument("--no-webui", action="store_true")
     p_inst.add_argument("--no-reasoning", action="store_true", help="Disable thinking (-rea off) for coding agents / tool APIs")
     p_inst.add_argument("--variant", choices=["base", "swift"], default="base", help="Model weights: base (Qwen4-35B-A3B) or swift (ukisai Swift-Qwen4-35B-A3B, -57%% total tokens on CPU coding eval)")
@@ -561,12 +657,18 @@ def main() -> int:
     p_start.add_argument("--host", default="127.0.0.1")
     p_start.add_argument("--port", type=int, default=8080)
     p_start.add_argument("--backend-port", type=int, default=8081)
-    p_start.add_argument("--ctx", type=int, default=0, help="Context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB; 128k–256k is viable on 32 GB)")
+    p_start.add_argument("--ctx", type=int, default=0, help="Per-slot context size (0 = auto: 8192 on <=16 GB, 32768 on >=22 GB; backend -c scales by --parallel)")
     p_start.add_argument("--cache-ram", type=int, default=None, help="Prefix-cache RAM cap in MiB (default: auto; 128 on <=16 GB, 1024 on 24 GB, 4096 on >=28 GB or ctx >=64k)")
     p_start.add_argument("--threads", type=int, default=0, help="CPU threads (0 = auto, P-core aware on Intel hybrid)")
+    p_start.add_argument("--parallel", type=int, default=1, help="Concurrent decode slots (-np N); >1 enables batched multi-user decode (omits --spec-type)")
     p_start.add_argument("--api-key", default="")
     p_start.add_argument("--low-ram", action="store_true", help="8 GB Low-RAM mode (mmap experts on NVMe, 0 swap)")
     p_start.add_argument("--full-vocab", action="store_true", help="Use full 248,320 vocabulary (CJK/Arabic/Emoji)")
+    p_start.add_argument("--code-vocab", action="store_true", help="Use compact 96k English/code/FR target shortlist (~108 MiB vs 156 MiB Latin-Pure)")
+    p_start.add_argument("--draft-model", default="", help="Optional DFlash/DFlash2 GGUF draft model path (single-slot opt-in)")
+    p_start.add_argument("--dflash-n-max", type=int, default=4, help="Max DFlash/DFlash2 draft block size when --draft-model is set (default: 4)")
+    p_start.add_argument("--dflash-p-min", type=float, default=0.35, help="DFlash2 lattice confidence early-stop threshold when --draft-model is set (0 disables, default: 0.35)")
+    p_start.add_argument("--spec-autotune", action="store_true", help="Enable single-stage MTP dynamic autotuning (useful at 12k+ long context)")
     p_start.add_argument("--no-reasoning", action="store_true", help="Disable thinking (-rea off). Prefer this for coding agents / tool APIs")
     p_start.add_argument("--gpu", action="store_true", help="Opt in to GPU offloading (default: 100%% pure CPU)")
     p_start.add_argument("--open", action="store_true", help="Open Web Chat in default browser")

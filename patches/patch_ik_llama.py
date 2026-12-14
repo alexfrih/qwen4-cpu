@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Patches ik_llama.cpp with 9 CPU-first optimizations for Qwen4-35B-A3B:
+Patches ik_llama.cpp with 11 CPU-first optimizations for Qwen4-35B-A3B:
   1. Surgical COPY + --custom-q (with --imatrix support) in src/llama-quantize.cpp
      -> Builds ActiveSlim-Pro models in ~15-30s without touching the 256 GSQ experts.
   2. CPU Smart Expert Reduction (-ser min,thresh):
@@ -9,8 +9,8 @@ Patches ik_llama.cpp with 9 CPU-first optimizations for Qwen4-35B-A3B:
   3. Linux 2 MB Transparent Huge Pages (MADV_HUGEPAGE) in ggml/src/ggml-backend.cpp
      -> Activates THP on >= 2 MiB CPU weight allocations (--no-mmap), slashing DTLB misses across 256 experts.
   4. Zero-pad AVX2/AVX-512 shortlist (src/graphs/qwen4_shortlist.h + src/llama.cpp):
-     -> Pre-initializes 16k draft shortlist and optional 142k Latin-Pure target shortlist BEFORE
-        iqk_repack_tensor, releases unused full output.weight pages via MADV_DONTNEED when target
+     -> Pre-initializes 16k draft shortlist and optional target shortlist (142k Latin-Pure or 96k Code-Compact)
+        BEFORE iqk_repack_tensor, releases unused full output.weight pages via MADV_DONTNEED when target
         shortlist is active, and eliminates ggml_pad copies via single-op resized map_custom1.
   5. Lossless fast-MTP expert cap (QWEN4_MTP_K in src/graphs/build_qwen4exp.cpp):
      -> Runs blk.40 draft layer with 2-4 experts instead of 8 (Target verifies every drafted token).
@@ -19,13 +19,20 @@ Patches ik_llama.cpp with 9 CPU-first optimizations for Qwen4-35B-A3B:
   7. Repacking of 220 file-aliased paired tensors under -dple in src/llama.cpp:
      -> Copies attn_qkv_gate (405 MiB), ssm_beta_alpha (2.1 MiB), and hc_*_down_inject to
         anonymous RAM (2 MiB Huge Pages for >= 2 MiB buffers), frees old mmap pages via interior
-        MADV_DONTNEED, and repacks to Q4_0_R8 / Q5_0_R4 / Q8_0_R8 (411 -> 631 repacked tensors).
+        MADV_DONTNEED, and repacks to Q4_0_R8 / Q5_0_R4 / Q8_0_R8 (411 -> 631+ repacked tensors).
   8. Fused Hyper-Connections in src/graphs/build_qwen4exp.cpp:
      -> qwen4_hc_combine_cb (scalar sigmoid per row + AVX2/AVX-512 FMA) and fused scalar qwen4_hc_scale_silu_cb.
   9. AVX2 DeltaNet Pass 1 + fused non-temporal MTP rollback checkpointing in ggml/src/iqk/iqk_mul_mat.cpp:
      -> Vectorizes Pass 1 (v_prime + out_val) on AVX2+FMA, replaces 6-op bitwise clamp with min/max,
         and streams saved_steps directly from registers via _mm256_stream_ps / _mm512_stream_ps + _mm_sfence,
         eliminating ~180-300 MiB/step of RFO DRAM reads and L3 cache eviction during MTP verification.
+ 10. DFlash/DFlash2 16k Q4_0_R8 draft shortlist + p_min lattice confidence early-stop
+     (src/graphs/build_dflash.cpp + common/speculative-dflash-impl.h):
+     -> Wires QWEN4_DRAFT_SHORTLIST_FILE (18 MiB vs 272.8 MiB) into DFlash/DFlash2 output head so DFlash2
+        works cleanly alongside target shortlists, and skips low-confidence lattice tail drafts when p_min > 0.
+ 11. AVX2+FMA register-tiled iqk_fused_delta_net_rows in ggml/src/iqk/iqk_mul_mat.cpp:
+     -> Keeps kRows=32 Pass-1 accumulators and v_new in 8 YMM registers (zero L1 spill) and replaces
+        6-op bitwise clamps with _mm256_max_ps/_mm256_min_ps during prefill (n_tokens >= 32 on AVX2).
 """
 import pathlib
 import sys
@@ -37,6 +44,8 @@ def _read(p: pathlib.Path) -> str:
 
 
 def _write(p: pathlib.Path, s: str) -> None:
+    if p.exists() and p.read_text(encoding="utf-8") == s:
+        return
     p.write_text(s, encoding="utf-8", newline="\n")
 
 
@@ -1576,3 +1585,160 @@ if nm_cpp.exists():
     if "#include <algorithm>" not in nmsrc:
         _write(nm_cpp, "#include <algorithm>\n" + nmsrc)
         print("[9h/9] Patched common/ngram-mod.cpp (added <algorithm> for Windows Clang/libc++ portability)")
+
+# 10. src/graphs/build_dflash.cpp + common/speculative-dflash-impl.h:
+#     - Wire 16k Q4_0_R8 draft shortlist (18 MiB vs 272.8 MiB) into DFlash/DFlash2 output head
+#       (also avoids reading MADV_DONTNEED-zeroed full output.weight when target shortlist is active).
+#     - Add optional p_min confidence early-stop on the DFlash2 selector lattice so prose stops at 1-2
+#       draft tokens while high-confidence code keeps full blocks (100% no-op when p_min <= 0).
+df_cpp = IK_DIR / "src/graphs/build_dflash.cpp"
+if df_cpp.exists():
+    dfsrc = _read(df_cpp)
+    if "qwen4_shortlist.h" not in dfsrc:
+        dfsrc = '#include "qwen4_shortlist.h"\n' + dfsrc
+        old_df_out = (
+            "    GGML_ASSERT(model.output_mtp != nullptr);\n"
+            "    ggml_tensor * result = build_output(lctx, ctx0, inpL, model.output_mtp, model.output_norm, cb);"
+        )
+        assert old_df_out in dfsrc, "Missing DFlash build_output anchor in build_dflash.cpp"
+        new_df_out = (
+            "    GGML_ASSERT(model.output_mtp != nullptr);\n"
+            "    ggml_tensor * result = nullptr;\n"
+            "    if (const char * dsl = std::getenv(\"QWEN4_DRAFT_SHORTLIST_FILE\"); dsl && dsl[0] != '\\0') {\n"
+            "        ggml_tensor * d_norm = model.output_norm\n"
+            "            ? llm_build_norm(ctx0, inpL, hparams, model.output_norm, nullptr, LLM_NORM_RMS, cb, -1)\n"
+            "            : inpL;\n"
+            "        result = qwen4_shortlist_mm(ctx0, model.output_mtp, d_norm, true);\n"
+            "    }\n"
+            "    if (!result) {\n"
+            "        result = build_output(lctx, ctx0, inpL, model.output_mtp, model.output_norm, cb);\n"
+            "    }"
+        )
+        dfsrc = dfsrc.replace(old_df_out, new_df_out, 1)
+        _write(df_cpp, dfsrc)
+        print("[10a/11] Patched src/graphs/build_dflash.cpp (16k Q4_0_R8 draft shortlist for DFlash/DFlash2)")
+
+df_impl = IK_DIR / "common/speculative-dflash-impl.h"
+if df_impl.exists():
+    disrc = _read(df_impl)
+    if "qwen4_dflash2_p_min" not in disrc:
+        old_lat = """                    result.push_back(dist.ids[(size_t) predecessor]);
+                    proposal_dists.push_back(std::move(dist));
+                } else {
+                    predecessor = (int32_t) std::distance(path,
+                            std::max_element(path, path + selector_top_k));
+                    result.push_back((llama_token) ids[(size_t) pos * selector_top_k + predecessor]);
+                }"""
+        assert old_lat in disrc, "Missing DFlash2 lattice greedy anchor in speculative-dflash-impl.h"
+        new_lat = """                    if (pos > 1 && params.p_min > 0.0f && dist.probs[(size_t) predecessor] < params.p_min) {
+                        break;
+                    }
+                    result.push_back(dist.ids[(size_t) predecessor]);
+                    proposal_dists.push_back(std::move(dist));
+                } else {
+                    // qwen4_dflash2_p_min: optional early-stop on low-confidence lattice positions
+                    predecessor = (int32_t) std::distance(path,
+                            std::max_element(path, path + selector_top_k));
+                    if (pos > 1 && params.p_min > 0.0f) {
+                        const float max_s = path[predecessor];
+                        float sum_e = 0.0f;
+                        for (int32_t k = 0; k < selector_top_k; ++k) {
+                            sum_e += std::exp(path[k] - max_s);
+                        }
+                        if (!(sum_e > 0.0f) || (1.0f / sum_e) < params.p_min) {
+                            break;
+                        }
+                    }
+                    result.push_back((llama_token) ids[(size_t) pos * selector_top_k + predecessor]);
+                }"""
+        disrc = disrc.replace(old_lat, new_lat, 1)
+        _write(df_impl, disrc)
+        print("[10b/11] Patched common/speculative-dflash-impl.h (DFlash2 lattice p_min early-stop)")
+
+# 11. ggml/src/iqk/iqk_mul_mat.cpp: AVX2+FMA register-tiled Pass 1 + clean min/max clamp in
+#     iqk_fused_delta_net_rows (prefill n_tokens >= 32 on AVX2 CPUs).
+iqksrc = _read(iqk_mm)
+if "QWEN4_AVX2_DELTANET_ROWS" not in iqksrc:
+    old_dn_rows = """            std::memset(v_prime, 0, kRows*sizeof(float));
+            std::memset(out_val, 0, kRows*sizeof(float));
+            for (int col = 0; col < head_dim; ++col) {
+                const float k_col = k_t[col];
+                const float q_col = q_t[col];
+                for (int row = 0; row < kRows; ++row) {
+                    const float s = S[row + col * kRows];
+                    v_prime[row] += s * k_col;
+                    out_val[row] += s * q_col;
+                }
+            }
+            for (int row = 0; row < kRows; ++row) {
+                const float v_new = v_t[row] * beta_val - v_prime[row] * beta_val * decay;
+                v_new_buf[row] = v_new;
+                out_t[row] = out_val[row] * decay * scale + v_new * attn_score;
+            }
+
+            auto vd = _mm256_set1_ps(decay);
+            auto vmin = _mm256_set1_ps(-1e6f);
+            auto vmax = _mm256_set1_ps( 1e6f);
+            for (int col = 0; col < head_dim; ++col) {
+                auto vk = _mm256_set1_ps(k_t[col]);
+                for (int row = 0; row < kRows; row += 8) {
+                    auto vs = _mm256_loadu_ps(S + col * kRows + row);
+                    auto vn = _mm256_loadu_ps(v_new_buf + row);
+                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
+                    auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
+                    auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
+                    vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));
+                    vs = _mm256_or_ps(_mm256_and_ps(mask_u, vmax), _mm256_andnot_ps(mask_u, vs));
+                    _mm256_storeu_ps(S + col * kRows + row, vs);
+                }
+            }"""
+    if old_dn_rows in iqksrc:
+        new_dn_rows = """            // QWEN4_AVX2_DELTANET_ROWS: keep kRows=32 accumulators & v_new in 8 YMM registers (zero L1 spill)
+            __m256 vp0 = _mm256_setzero_ps(), vp1 = _mm256_setzero_ps();
+            __m256 vp2 = _mm256_setzero_ps(), vp3 = _mm256_setzero_ps();
+            __m256 ov0 = _mm256_setzero_ps(), ov1 = _mm256_setzero_ps();
+            __m256 ov2 = _mm256_setzero_ps(), ov3 = _mm256_setzero_ps();
+            for (int col = 0; col < head_dim; ++col) {
+                const __m256 vk = _mm256_set1_ps(k_t[col]);
+                const __m256 vq = _mm256_set1_ps(q_t[col]);
+                const float * scol = S + col * kRows;
+                const __m256 s0 = _mm256_loadu_ps(scol + 0);
+                const __m256 s1 = _mm256_loadu_ps(scol + 8);
+                const __m256 s2 = _mm256_loadu_ps(scol + 16);
+                const __m256 s3 = _mm256_loadu_ps(scol + 24);
+                vp0 = _mm256_fmadd_ps(s0, vk, vp0); ov0 = _mm256_fmadd_ps(s0, vq, ov0);
+                vp1 = _mm256_fmadd_ps(s1, vk, vp1); ov1 = _mm256_fmadd_ps(s1, vq, ov1);
+                vp2 = _mm256_fmadd_ps(s2, vk, vp2); ov2 = _mm256_fmadd_ps(s2, vq, ov2);
+                vp3 = _mm256_fmadd_ps(s3, vk, vp3); ov3 = _mm256_fmadd_ps(s3, vq, ov3);
+            }
+            const __m256 vc1 = _mm256_set1_ps(beta_val);
+            const __m256 vc2 = _mm256_set1_ps(beta_val * decay);
+            const __m256 vc3 = _mm256_set1_ps(decay * scale);
+            const __m256 vc4 = _mm256_set1_ps(attn_score);
+            const __m256 vn0 = _mm256_fnmadd_ps(vp0, vc2, _mm256_mul_ps(_mm256_loadu_ps(v_t + 0),  vc1));
+            const __m256 vn1 = _mm256_fnmadd_ps(vp1, vc2, _mm256_mul_ps(_mm256_loadu_ps(v_t + 8),  vc1));
+            const __m256 vn2 = _mm256_fnmadd_ps(vp2, vc2, _mm256_mul_ps(_mm256_loadu_ps(v_t + 16), vc1));
+            const __m256 vn3 = _mm256_fnmadd_ps(vp3, vc2, _mm256_mul_ps(_mm256_loadu_ps(v_t + 24), vc1));
+            _mm256_storeu_ps(out_t + 0,  _mm256_fmadd_ps(vn0, vc4, _mm256_mul_ps(ov0, vc3)));
+            _mm256_storeu_ps(out_t + 8,  _mm256_fmadd_ps(vn1, vc4, _mm256_mul_ps(ov1, vc3)));
+            _mm256_storeu_ps(out_t + 16, _mm256_fmadd_ps(vn2, vc4, _mm256_mul_ps(ov2, vc3)));
+            _mm256_storeu_ps(out_t + 24, _mm256_fmadd_ps(vn3, vc4, _mm256_mul_ps(ov3, vc3)));
+
+            const __m256 vd   = _mm256_set1_ps(decay);
+            const __m256 vmin = _mm256_set1_ps(-1e6f);
+            const __m256 vmax = _mm256_set1_ps( 1e6f);
+            for (int col = 0; col < head_dim; ++col) {
+                const __m256 vk = _mm256_set1_ps(k_t[col]);
+                float * scol = S + col * kRows;
+                __m256 s0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(_mm256_loadu_ps(scol + 0),  vd));
+                __m256 s1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(_mm256_loadu_ps(scol + 8),  vd));
+                __m256 s2 = _mm256_fmadd_ps(vn2, vk, _mm256_mul_ps(_mm256_loadu_ps(scol + 16), vd));
+                __m256 s3 = _mm256_fmadd_ps(vn3, vk, _mm256_mul_ps(_mm256_loadu_ps(scol + 24), vd));
+                _mm256_storeu_ps(scol + 0,  _mm256_max_ps(vmin, _mm256_min_ps(vmax, s0)));
+                _mm256_storeu_ps(scol + 8,  _mm256_max_ps(vmin, _mm256_min_ps(vmax, s1)));
+                _mm256_storeu_ps(scol + 16, _mm256_max_ps(vmin, _mm256_min_ps(vmax, s2)));
+                _mm256_storeu_ps(scol + 24, _mm256_max_ps(vmin, _mm256_min_ps(vmax, s3)));
+            }
+            (void)v_new_buf; (void)v_prime; (void)out_val;"""
+        _write(iqk_mm, iqksrc.replace(old_dn_rows, new_dn_rows, 1))
+        print("[11/11] Patched ggml/src/iqk/iqk_mul_mat.cpp (AVX2 register-tiled iqk_fused_delta_net_rows)")

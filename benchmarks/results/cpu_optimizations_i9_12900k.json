@@ -1,0 +1,99 @@
+{
+  "benchmark": "pure_cpu_runtime_optimizations_i9_12900k",
+  "date": "2026-12-14",
+  "hardware": {
+    "cpu": "Intel Core i9-12900K (8 P-cores pinned via taskset, AVX2 + AVX-VNNI, 0% GPU)",
+    "measured_dram_read_gb_s": 38.6,
+    "active_per_token_traffic_gib": 1.55
+  },
+  "prefill_patch11_interleaved_3540tok_llama_cli": {
+    "baseline_no_patch11_tps": [135.16, 126.52],
+    "baseline_avg_tps": 130.84,
+    "patched_avx2_deltanet_rows_tps": [137.20, 153.91],
+    "patched_avg_tps": 145.56,
+    "measured_gain_pct": 11.3
+  },
+  "prefill_patch11_3291tok_llama_server": {
+    "baseline_pp_tps": 114.4,
+    "patched_pp_tps": 129.8,
+    "measured_gain_pct": 13.5
+  },
+  "parallel_batching_4_concurrent_requests": {
+    "np1_suffix_mtp": {
+      "wall_s": 28.53,
+      "aggregate_tps": 26.92,
+      "per_request_tps": [23.29, 25.11, 35.92, 37.00],
+      "rss_gib": 13.64
+    },
+    "np4_batched_no_spec": {
+      "wall_s": 24.67,
+      "aggregate_tps": 31.13,
+      "per_request_tps": [10.02, 10.01, 10.21, 10.21],
+      "rss_gib": 13.12,
+      "aggregate_gain_pct": 15.6,
+      "rss_delta_mib": -532
+    },
+    "np8_batched_8_concurrent_no_spec": {
+      "wall_s": 50.37,
+      "aggregate_tps": 30.50,
+      "per_request_tps_range": [5.59, 5.86],
+      "rss_gib": 13.37
+    }
+  },
+  "long_context_13307tok_qsa_c24576": {
+    "suffix_mtp": {
+      "pp_tps": 120.1,
+      "tg_tps": 18.40,
+      "draft_acc": "60/127",
+      "rss_gib": 13.90
+    },
+    "mtp_spec_autotune": {
+      "pp_tps": 112.8,
+      "tg_tps": 19.80,
+      "draft_acc": "61/116",
+      "rss_gib": 13.66,
+      "decode_gain_pct": 7.6
+    }
+  },
+  "dflash2_patched_16k_shortlist_and_p_min": {
+    "dflash2_q8_n4_p0": {
+      "chat_tps": 14.54,
+      "code_tps": 17.38,
+      "refactor_tps": 20.60,
+      "rss_gib": 13.93
+    },
+    "dflash2_q8_n4_p035": {
+      "chat_tps": 17.18,
+      "code_tps": 18.45,
+      "refactor_tps": 25.25,
+      "rss_gib": 13.93,
+      "p_min_gain_chat_pct": 18.2,
+      "p_min_gain_code_pct": 6.2,
+      "p_min_gain_refactor_pct": 22.6
+    },
+    "dflash2_q4km_n4_p035_p8": {
+      "chat_tps": 15.87,
+      "code_tps": 19.08,
+      "refactor_tps": 25.30,
+      "rss_gib": 13.75
+    },
+    "default_suffix_mtp_p8_reference": {
+      "chat_tps": 22.34,
+      "code_tps": 25.12,
+      "refactor_tps": 30.27,
+      "rss_gib": 13.64
+    }
+  },
+  "footprint_reductions_raw_1tok_decode": {
+    "f32r_latin142k_head_156mib_tps": 18.70,
+    "q8r_latin142k_minus67mib_tps": 19.48,
+    "q8r_code96k_minus115mib_tps": 20.03,
+    "notes": "96k code shortlist (98,304 rows, 108.0 MiB) preserves all pure-ASCII tokens <98,304 including triple backticks (tid=71,093); 32k/48k were rejected after dropping ``` and RU."
+  },
+  "rejected_after_regression": {
+    "hybrid_pe16_prefill": "95.0 vs 129.8 tok/s (-27% due to E-core barrier drag)",
+    "hybrid_pe24_smt_prefill": "69.2 vs 129.8 tok/s (-47%)",
+    "p8_smt16_prefill": "113.8 vs 129.8 tok/s (-12%)",
+    "low_ram_prexp_warm": "16.28/20.73/19.64 vs 17.72/22.76/23.09 tok/s (-8% to -15%)"
+  }
+}

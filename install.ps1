@@ -3,7 +3,8 @@
 #   irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex
 # Optional env vars:
 #   $env:QWEN4_DIR, $env:QWEN4_PORT, $env:QWEN4_API_KEY, $env:QWEN4_VARIANT="base|swift", $env:QWEN4_LOW_RAM="1",
-#   $env:QWEN4_FULL_VOCAB="1", $env:QWEN4_ISA="avx2|avx512", $env:QWEN4_NO_START="1", $env:QWEN4_SKIP_WEIGHTS="1"
+#   $env:QWEN4_FULL_VOCAB="1", $env:QWEN4_CODE_VOCAB="1", $env:QWEN4_PARALLEL="4", $env:QWEN4_DRAFT_MODEL="...",
+#   $env:QWEN4_SPEC_AUTOTUNE="1", $env:QWEN4_ISA="avx2|avx512", $env:QWEN4_NO_START="1", $env:QWEN4_SKIP_WEIGHTS="1"
 & {
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -26,9 +27,16 @@ $ModelPrefix = if ($Variant -eq "swift") { "Swift-Qwen4" } else { "Qwen4" }
 $Shard1Name  = "$ModelPrefix-GSQ3-HCQ5-F32R-00001-of-00002.gguf"
 $Shard2Name  = "$ModelPrefix-GSQ3-HCQ5-F32R-00002-of-00002.gguf"
 $Shard1MinBytes = if ($Variant -eq "swift") { [int64]14133780704 } else { [int64]14133780768 }
-$FullVocab   = if ($env:QWEN4_FULL_VOCAB -eq "1") { $true } else { $false }
-$NoStart     = if ($env:QWEN4_NO_START -eq "1")   { $true } else { $false }
-$SkipWeights = if ($env:QWEN4_SKIP_WEIGHTS -eq "1") { $true } else { $false }
+$FullVocab    = if ($env:QWEN4_FULL_VOCAB -eq "1")    { $true } else { $false }
+$CodeVocab    = if ($env:QWEN4_CODE_VOCAB -eq "1")    { $true } else { $false }
+$Parallel     = if ($env:QWEN4_PARALLEL)              { $env:QWEN4_PARALLEL } else { "1" }
+if ($Parallel -notmatch "^[1-9][0-9]*$") {
+    throw "[qwen4] QWEN4_PARALLEL must be a positive integer (got '$Parallel')."
+}
+$DraftModel   = if ($env:QWEN4_DRAFT_MODEL)           { $env:QWEN4_DRAFT_MODEL } else { "" }
+$SpecAutotune = if ($env:QWEN4_SPEC_AUTOTUNE -eq "1") { $true } else { $false }
+$NoStart      = if ($env:QWEN4_NO_START -eq "1")      { $true } else { $false }
+$SkipWeights  = if ($env:QWEN4_SKIP_WEIGHTS -eq "1")  { $true } else { $false }
 
 if ([Environment]::Is64BitOperatingSystem -eq $false) {
     throw "[qwen4] 64-bit Windows (x86_64) is required."
@@ -75,7 +83,7 @@ if ($env:QWEN4_LOW_RAM -eq "1") {
     $LowRam = $true
 }
 
-New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "bin"), (Join-Path $InstallDir "models"), (Join-Path $InstallDir "webui"), (Join-Path $InstallDir "assets") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "bin"), (Join-Path $InstallDir "models"), (Join-Path $InstallDir "webui"), (Join-Path $InstallDir "assets"), (Join-Path $InstallDir "scripts") | Out-Null
 
 Write-Host ""
 Write-Host "  qwen4-cpu . Zero-Friction Native Windows Installer (0 GPU)"
@@ -150,6 +158,7 @@ try {
     Copy-Item -Recurse -Force (Join-Path $RepoSrc "webui\*") (Join-Path $InstallDir "webui")
     Copy-Item -Force (Join-Path $RepoSrc "assets\qwen4-cpu-mark.svg") (Join-Path $InstallDir "assets\")
     Copy-Item -Force (Join-Path $RepoSrc "assets\how-it-works.png") (Join-Path $InstallDir "assets\")
+    Copy-Item -Force (Join-Path $RepoSrc "scripts\make_shortlist.py") (Join-Path $InstallDir "scripts\make_shortlist.py")
     Copy-Item -Force (Join-Path $RepoSrc "qwen4") (Join-Path $InstallDir "qwen4.py")
 
     # Ensure a real Python 3.9+ runtime (skip Windows Store stub; bundle 11 MB embeddable Python if needed)
@@ -299,8 +308,12 @@ if ($NoStart) {
 }
 
 $StartArgs = @((Join-Path $InstallDir "qwen4.py"), "start", "--variant", $Variant, "--host", $HostAddr, "--port", $Port, "--backend-port", $BackendPort, "--open")
-if ($ApiKey)    { $StartArgs += @("--api-key", $ApiKey) }
-if ($LowRam)    { $StartArgs += "--low-ram" }
-if ($FullVocab) { $StartArgs += "--full-vocab" }
+if ($ApiKey)       { $StartArgs += @("--api-key", $ApiKey) }
+if ($LowRam)       { $StartArgs += "--low-ram" }
+if ($FullVocab)    { $StartArgs += "--full-vocab" }
+if ($CodeVocab)    { $StartArgs += "--code-vocab" }
+if ([int]$Parallel -gt 1) { $StartArgs += @("--parallel", $Parallel) }
+if ($DraftModel)   { $StartArgs += @("--draft-model", $DraftModel) }
+if ($SpecAutotune) { $StartArgs += "--spec-autotune" }
 & $PyExe @StartArgs
 }

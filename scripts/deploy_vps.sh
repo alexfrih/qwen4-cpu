@@ -3,7 +3,7 @@
 # Prebuilt binaries need glibc >= 2.35 (24.04+). Ubuntu 26.04 is the current VPS image that
 # satisfies that and avoids pip-vs-apt huggingface_hub fights (download GGUF with aria2/curl).
 # Usage:
-#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--low-ram] [--full-vocab] [--no-webui] [--no-reasoning]
+#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|gsq3-hcq5-q8r|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--parallel 1] [--code-vocab] [--draft-model PATH] [--spec-autotune] [--low-ram] [--full-vocab] [--no-webui] [--no-reasoning]
 set -euo pipefail
 
 VARIANT="base"
@@ -15,8 +15,14 @@ THREADS="$(nproc)"
 CTX="32768"
 CACHE_RAM="4096"
 SER="4,0.40"
+PARALLEL="1"
 LOW_RAM="0"
 FULL_VOCAB="0"
+CODE_VOCAB="0"
+DRAFT_MODEL=""
+DFLASH_N_MAX="4"
+DFLASH_P_MIN="0.35"
+SPEC_AUTOTUNE="0"
 NO_REASONING="0"
 WITH_WEBUI="1"
 INSTALL_DIR="/opt/qwen4"
@@ -31,8 +37,14 @@ while [[ $# -gt 0 ]]; do
     --ctx) CTX="$2"; shift 2 ;;
     --cache-ram) CACHE_RAM="$2"; shift 2 ;;
     --ser) SER="$2"; shift 2 ;;
+    --parallel) PARALLEL="$2"; shift 2 ;;
     --low-ram) LOW_RAM="1"; shift ;;
     --full-vocab) FULL_VOCAB="1"; shift ;;
+    --code-vocab) CODE_VOCAB="1"; shift ;;
+    --draft-model) DRAFT_MODEL="$2"; shift 2 ;;
+    --dflash-n-max) DFLASH_N_MAX="$2"; shift 2 ;;
+    --dflash-p-min) DFLASH_P_MIN="$2"; shift 2 ;;
+    --spec-autotune) SPEC_AUTOTUNE="1"; shift ;;
     --no-reasoning) NO_REASONING="1"; shift ;;
     --no-webui) WITH_WEBUI="0"; shift ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
@@ -48,6 +60,17 @@ elif [ "$VARIANT" = "base" ]; then
 else
   echo "Unknown --variant: $VARIANT (expected: base or swift)" >&2
   exit 1
+fi
+if ! [[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: --parallel must be a positive integer (got '$PARALLEL')" >&2
+  exit 1
+fi
+if [ -n "$DRAFT_MODEL" ]; then
+  if [ ! -f "$DRAFT_MODEL" ]; then
+    echo "ERROR: --draft-model file not found: $DRAFT_MODEL" >&2
+    exit 1
+  fi
+  DRAFT_MODEL="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$DRAFT_MODEL")"
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -83,6 +106,9 @@ if [ "$PROFILE" = "gsq2-pro" ]; then
 elif [ "$PROFILE" = "gsq3-hcq5" ]; then
   SRC_NAME="${MODEL_PREFIX}-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
   OUT_PRE="$INSTALL_DIR/models/${MODEL_PREFIX}-GSQ3-HCQ5-F32R"
+elif [ "$PROFILE" = "gsq3-hcq5-q8r" ]; then
+  SRC_NAME="${MODEL_PREFIX}-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+  OUT_PRE="$INSTALL_DIR/models/${MODEL_PREFIX}-GSQ3-HCQ5-Q8R"
 else
   SRC_NAME="${MODEL_PREFIX}-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
   OUT_PRE="$INSTALL_DIR/models/${MODEL_PREFIX}-GSQ3-ActiveSlim-Pro"
@@ -98,6 +124,9 @@ P2=$!
 
 python3 "$SCRIPT_DIR/scripts/make_shortlist.py" --mode draft --tiktoken "$INSTALL_DIR/tiktoken.model" --output "$INSTALL_DIR/qwen4_sl_16k.bin"
 python3 "$SCRIPT_DIR/scripts/make_shortlist.py" --mode latin-pure --tiktoken "$INSTALL_DIR/tiktoken.model" --output "$INSTALL_DIR/qwen4_sl_latin_pure.bin"
+if [ "$CODE_VOCAB" = "1" ]; then
+  python3 "$SCRIPT_DIR/scripts/make_shortlist.py" --mode code --size 98304 --tiktoken "$INSTALL_DIR/tiktoken.model" --output "$INSTALL_DIR/qwen4_sl_code_96k.bin"
+fi
 wait "$P1" "$P2"
 wait "$BUILD_PID" || { tail -n 50 /tmp/ik_build.log; exit 1; }
 cp "$INSTALL_DIR/ik_llama.cpp/build/bin/"{llama-cli,llama-quantize,llama-server} "$INSTALL_DIR/bin/"
@@ -140,21 +169,48 @@ if [ "$LOW_RAM" = "1" ]; then
   # 8-12 GB RAM VPS mode: pure file-backed mmap experts on NVMe + hot experts cached by Linux LRU
   MEM_FLAGS="-dple -dexp"
   BATCH_FLAGS="-b 512 -ub 512"
-  [ "$CTX" = "32768" ] && CTX="8192"
+  if [ "$CTX" = "32768" ]; then
+    CTX="$( [ "$PARALLEL" -gt 1 ] && echo 4096 || echo 8192 )"
+  fi
   [ "$CACHE_RAM" = "4096" ] && CACHE_RAM="128"
 elif [ "$HOST_RAM_GB" -lt 22 ] || [ "$CTX" -le 8192 ]; then
   # 16 GB zero-swap VPS mode: keeps total RSS cleanly under 14.3 GiB
   BATCH_FLAGS="-b 512 -ub 512"
-  [ "$CTX" = "32768" ] && CTX="8192"
+  if [ "$CTX" = "32768" ]; then
+    CTX="$( [ "$PARALLEL" -gt 1 ] && echo 4096 || echo 8192 )"
+  fi
   [ "$CACHE_RAM" = "4096" ] && CACHE_RAM="128"
+elif [ "$PARALLEL" -gt 1 ] && [ "$CTX" = "32768" ]; then
+  CTX="8192"
 fi
-if [ "$CTX" -ge 65536 ] && [ "$CACHE_RAM" -lt 4096 ]; then
+# CTX is per-slot context (advertised to Web UI); llama-server splits -c evenly across -np slots
+TOTAL_CTX="$(( CTX * PARALLEL ))"
+if [ "$TOTAL_CTX" -ge 65536 ] && [ "$CACHE_RAM" -lt 4096 ]; then
   CACHE_RAM="4096"
 fi
 
 TGT_SL_ENV="Environment=\"QWEN4_SHORTLIST_FILE=$INSTALL_DIR/qwen4_sl_latin_pure.bin\""
 if [ "$FULL_VOCAB" = "1" ]; then
   TGT_SL_ENV="# Full 248,320 vocabulary enabled (--full-vocab)"
+elif [ "$CODE_VOCAB" = "1" ]; then
+  TGT_SL_ENV="Environment=\"QWEN4_SHORTLIST_FILE=$INSTALL_DIR/qwen4_sl_code_96k.bin\""
+fi
+
+SPEC_FLAGS="--spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50"
+if [ "$PARALLEL" -gt 1 ]; then
+  if [ -n "$DRAFT_MODEL" ] || [ "$SPEC_AUTOTUNE" = "1" ]; then
+    echo "[deploy] NOTE: disabling speculative decoding (--draft-model/--spec-autotune) because --parallel ${PARALLEL} uses batched multi-slot decode"
+  fi
+  SPEC_FLAGS=""
+elif [ -n "$DRAFT_MODEL" ]; then
+  if [ "$DFLASH_P_MIN" != "0" ] && [ "$DFLASH_P_MIN" != "0.0" ]; then
+    SPEC_FLAGS="--model-draft \"$DRAFT_MODEL\" --spec-type dflash:n_max=${DFLASH_N_MAX},p_min=${DFLASH_P_MIN}"
+  else
+    SPEC_FLAGS="--model-draft \"$DRAFT_MODEL\" --spec-type dflash:n_max=${DFLASH_N_MAX}"
+  fi
+  [ "$SPEC_AUTOTUNE" = "1" ] && SPEC_FLAGS="$SPEC_FLAGS --spec-autotune"
+elif [ "$SPEC_AUTOTUNE" = "1" ]; then
+  SPEC_FLAGS="--spec-type mtp:n_max=4,p_min=0.50 --spec-autotune"
 fi
 
 cat > /etc/systemd/system/qwen4.service << EOF
@@ -177,13 +233,13 @@ ExecStart=$INSTALL_DIR/bin/llama-server \
   -m ${OUT_PRE}-00001-of-00002.gguf \
   --alias qwen4-35b-a3b \
   --host $LLAMA_HOST --port $LLAMA_PORT $API_FLAG \
-  -ngl 0 -t $THREADS -tb $THREADS -c $CTX -np 1 \
+  -ngl 0 -t $THREADS -tb $THREADS -c $TOTAL_CTX -np $PARALLEL \
   -fa on $BATCH_FLAGS \
   --cache-ram $CACHE_RAM --ctx-checkpoints-interval 512 \
   -ctk q8_0 -ctv q8_0 \
   $MEM_FLAGS \
   -ser $SER \
-  --spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50 \
+  $SPEC_FLAGS \
   $REASONING_FLAGS
 Restart=always
 RestartSec=3

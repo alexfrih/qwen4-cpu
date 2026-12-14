@@ -16,6 +16,12 @@ BACKEND_PORT="${QWEN4_BACKEND_PORT:-8081}"
 API_KEY="${QWEN4_API_KEY:-}"
 VARIANT="${QWEN4_VARIANT:-base}"
 FULL_VOCAB="${QWEN4_FULL_VOCAB:-0}"
+CODE_VOCAB="${QWEN4_CODE_VOCAB:-0}"
+PARALLEL="${QWEN4_PARALLEL:-1}"
+DRAFT_MODEL="${QWEN4_DRAFT_MODEL:-}"
+DFLASH_N_MAX="${QWEN4_DFLASH_N_MAX:-4}"
+DFLASH_P_MIN="${QWEN4_DFLASH_P_MIN:-0.35}"
+SPEC_AUTOTUNE="${QWEN4_SPEC_AUTOTUNE:-0}"
 LOW_RAM="${QWEN4_LOW_RAM:-auto}"
 SYSTEM_INSTALL="0"
 NO_START="0"
@@ -31,6 +37,12 @@ while [[ $# -gt 0 ]]; do
     --api-key) API_KEY="$2"; shift 2 ;;
     --variant) VARIANT="$2"; shift 2 ;;
     --full-vocab) FULL_VOCAB="1"; shift ;;
+    --code-vocab) CODE_VOCAB="1"; shift ;;
+    --parallel) PARALLEL="$2"; shift 2 ;;
+    --draft-model) DRAFT_MODEL="$2"; shift 2 ;;
+    --dflash-n-max) DFLASH_N_MAX="$2"; shift 2 ;;
+    --dflash-p-min) DFLASH_P_MIN="$2"; shift 2 ;;
+    --spec-autotune) SPEC_AUTOTUNE="1"; shift ;;
     --low-ram) LOW_RAM="1"; shift ;;
     --system) SYSTEM_INSTALL="1"; shift ;;
     --no-start) NO_START="1"; shift ;;
@@ -48,6 +60,12 @@ Options:
   --api-key KEY       Optional Bearer API key
   --variant NAME      Model weights: base (Qwen4-35B-A3B) or swift (Swift-Qwen4-35B-A3B, -57% tokens on coding)
   --full-vocab        Use all 248,320 tokens (CJK/Arabic/Emoji; ~10% slower)
+  --code-vocab        Use compact 96k English/code/FR target shortlist (~108 MiB vs 156 MiB Latin-Pure)
+  --parallel N        Concurrent decode slots (-np N); >1 enables batched multi-user decode (omits speculation)
+  --draft-model PATH  Optional DFlash/DFlash2 GGUF draft model (single-slot opt-in)
+  --dflash-n-max N    Max DFlash/DFlash2 draft block size (default: 4)
+  --dflash-p-min F    DFlash2 confidence early-stop threshold (0 disables, default: 0.35)
+  --spec-autotune     Enable single-stage MTP dynamic autotuning (useful at 12k+ long context)
   --low-ram           Force 8 GB RAM mode (mmap experts on NVMe, 0 swap)
   --no-reasoning      Disable thinking (-rea off). Prefer this for coding agents / tool APIs
   --system            Install to /opt/qwen4 with systemd services (requires root)
@@ -66,6 +84,17 @@ case "$VARIANT" in
   swift) MODEL_PREFIX="Swift-Qwen4" ;;
   *) echo "[qwen4] ERROR: Unknown --variant '$VARIANT' (expected: base or swift)" >&2; exit 1 ;;
 esac
+if ! [[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[qwen4] ERROR: --parallel must be a positive integer (got '$PARALLEL')" >&2
+  exit 1
+fi
+if [[ -n "$DRAFT_MODEL" ]]; then
+  if [[ ! -f "$DRAFT_MODEL" ]]; then
+    echo "[qwen4] ERROR: --draft-model file not found: $DRAFT_MODEL" >&2
+    exit 1
+  fi
+  DRAFT_MODEL="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$DRAFT_MODEL")"
+fi
 SHARD1_NAME="${MODEL_PREFIX}-GSQ3-HCQ5-F32R-00001-of-00002.gguf"
 SHARD2_NAME="${MODEL_PREFIX}-GSQ3-HCQ5-F32R-00002-of-00002.gguf"
 
@@ -95,7 +124,7 @@ for cmd in curl python3 tar; do
   fi
 done
 
-mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/models" "$INSTALL_DIR/webui" "$INSTALL_DIR/assets"
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/models" "$INSTALL_DIR/webui" "$INSTALL_DIR/assets" "$INSTALL_DIR/scripts"
 
 # Detect RAM (GiB), CPU ISA (strict x86-64-v4 + VNNI + VBMI for AVX-512), and thread count
 RAM_GB="16"
@@ -196,6 +225,7 @@ tar -xzf "$TMP_TAR/repo.tar.gz" -C "$TMP_TAR"
 REPO_SRC="$(find "$TMP_TAR" -mindepth 1 -maxdepth 1 -type d | head -n1)"
 cp -a "$REPO_SRC/webui/." "$INSTALL_DIR/webui/"
 cp -a "$REPO_SRC/assets/qwen4-cpu-mark.svg" "$REPO_SRC/assets/how-it-works.png" "$INSTALL_DIR/assets/"
+cp -a "$REPO_SRC/scripts/make_shortlist.py" "$INSTALL_DIR/scripts/make_shortlist.py"
 cp -a "$REPO_SRC/qwen4" "$INSTALL_DIR/qwen4.new.$$"
 chmod +x "$INSTALL_DIR/qwen4.new.$$"
 mv -f "$INSTALL_DIR/qwen4.new.$$" "$INSTALL_DIR/qwen4"
@@ -445,20 +475,50 @@ if [[ "$SYSTEM_INSTALL" = "1" && "$OS" = "Linux" && "$(id -u)" = "0" && -d /etc/
   CACHE_RAM="4096"
   if [[ "$LOW_RAM" = "1" ]]; then
     MEM_FLAGS="-dple -dexp"
-    CTX="8192"
+    CTX="$( [[ "$PARALLEL" -gt 1 ]] && echo 4096 || echo 8192 )"
     BATCH_FLAGS="-b 512 -ub 512"
     CACHE_RAM="128"
   elif [[ "$RAM_GB" -lt 22 ]]; then
-    CTX="8192"
+    CTX="$( [[ "$PARALLEL" -gt 1 ]] && echo 4096 || echo 8192 )"
     BATCH_FLAGS="-b 512 -ub 512"
     CACHE_RAM="128"
+  elif [[ "$PARALLEL" -gt 1 ]]; then
+    CTX="8192"
+  fi
+  TOTAL_CTX="$(( CTX * PARALLEL ))"
+  if [[ "$TOTAL_CTX" -ge 65536 ]] && [[ "$CACHE_RAM" -lt 4096 ]]; then
+    CACHE_RAM="4096"
   fi
   REASONING_FLAGS="--jinja --reasoning auto --reasoning-format deepseek --reasoning-effort low --reasoning-budget 768"
   if [[ "$NO_REASONING" = "1" ]]; then
     REASONING_FLAGS="--jinja -rea off"
   fi
   TGT_ENV="Environment=\"QWEN4_SHORTLIST_FILE=${INSTALL_DIR}/qwen4_sl_latin_pure.bin\""
-  [[ "$FULL_VOCAB" = "1" ]] && TGT_ENV="# Full vocabulary enabled"
+  if [[ "$FULL_VOCAB" = "1" ]]; then
+    TGT_ENV="# Full vocabulary enabled"
+  elif [[ "$CODE_VOCAB" = "1" ]]; then
+    if [[ ! -f "${INSTALL_DIR}/qwen4_sl_code_96k.bin" && -f "${INSTALL_DIR}/scripts/make_shortlist.py" ]]; then
+      python3 "${INSTALL_DIR}/scripts/make_shortlist.py" --mode code --size 98304 \
+        --tiktoken "${INSTALL_DIR}/tiktoken.model" --output "${INSTALL_DIR}/qwen4_sl_code_96k.bin" || true
+    fi
+    [[ -f "${INSTALL_DIR}/qwen4_sl_code_96k.bin" ]] && TGT_ENV="Environment=\"QWEN4_SHORTLIST_FILE=${INSTALL_DIR}/qwen4_sl_code_96k.bin\""
+  fi
+  SPEC_FLAGS="--spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50"
+  if [[ "$PARALLEL" -gt 1 ]]; then
+    if [[ -n "$DRAFT_MODEL" || "$SPEC_AUTOTUNE" = "1" ]]; then
+      echo "[qwen4] NOTE: disabling speculative decoding (--draft-model/--spec-autotune) because --parallel ${PARALLEL} uses batched multi-slot decode"
+    fi
+    SPEC_FLAGS=""
+  elif [[ -n "$DRAFT_MODEL" ]]; then
+    if [[ "$DFLASH_P_MIN" != "0" && "$DFLASH_P_MIN" != "0.0" ]]; then
+      SPEC_FLAGS="--model-draft \"${DRAFT_MODEL}\" --spec-type dflash:n_max=${DFLASH_N_MAX},p_min=${DFLASH_P_MIN}"
+    else
+      SPEC_FLAGS="--model-draft \"${DRAFT_MODEL}\" --spec-type dflash:n_max=${DFLASH_N_MAX}"
+    fi
+    [[ "$SPEC_AUTOTUNE" = "1" ]] && SPEC_FLAGS="${SPEC_FLAGS} --spec-autotune"
+  elif [[ "$SPEC_AUTOTUNE" = "1" ]]; then
+    SPEC_FLAGS="--spec-type mtp:n_max=4,p_min=0.50 --spec-autotune"
+  fi
   API_FLAG=""
   WEB_ENV_FILE=""
   if [[ -n "$API_KEY" ]]; then
@@ -489,13 +549,13 @@ ExecStart=${INSTALL_DIR}/bin/llama-server \
   -m ${INSTALL_DIR}/models/${SHARD1_NAME} \
   --alias qwen4-35b-a3b \
   --host 127.0.0.1 --port ${BACKEND_PORT} ${API_FLAG} \
-  -ngl 0 -t ${CORES} -tb ${CORES} -c ${CTX} -np 1 \
+  -ngl 0 -t ${CORES} -tb ${CORES} -c ${TOTAL_CTX} -np ${PARALLEL} \
   -fa on ${BATCH_FLAGS} \
   --cache-ram ${CACHE_RAM} --ctx-checkpoints-interval 512 \
   -ctk q8_0 -ctv q8_0 \
   ${MEM_FLAGS} \
   -ser 4,0.40 \
-  --spec-type suffix:n_max=8 --spec-type mtp:n_max=4,p_min=0.50 \
+  ${SPEC_FLAGS} \
   ${REASONING_FLAGS}
 Restart=always
 RestartSec=3
@@ -551,5 +611,9 @@ START_ARGS=(start --variant "$VARIANT" --host "$HOST" --port "$PORT" --backend-p
 [[ -n "$API_KEY" ]] && START_ARGS+=(--api-key "$API_KEY")
 [[ "$LOW_RAM" = "1" ]] && START_ARGS+=(--low-ram)
 [[ "$FULL_VOCAB" = "1" ]] && START_ARGS+=(--full-vocab)
+[[ "$CODE_VOCAB" = "1" ]] && START_ARGS+=(--code-vocab)
+[[ "$PARALLEL" -gt 1 ]] && START_ARGS+=(--parallel "$PARALLEL")
+[[ -n "$DRAFT_MODEL" ]] && START_ARGS+=(--draft-model "$DRAFT_MODEL" --dflash-n-max "$DFLASH_N_MAX" --dflash-p-min "$DFLASH_P_MIN")
+[[ "$SPEC_AUTOTUNE" = "1" ]] && START_ARGS+=(--spec-autotune)
 [[ "$NO_REASONING" = "1" ]] && START_ARGS+=(--no-reasoning)
 exec "$INSTALL_DIR/qwen4" "${START_ARGS[@]}"

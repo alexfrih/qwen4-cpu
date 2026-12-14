@@ -34,6 +34,18 @@ def build_rules(profile: str) -> str:
             [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q4_0" for s in DENSE_Q4]
             + [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q5_0" for s in HC_TENSORS]
         )
+    elif profile == "gsq3-hcq5-q8r":
+        # Same as gsq3-hcq5 plus Q8_0_R8 routers (blk.0..40 ffn_gate_inp: 82 -> 21.8 MiB),
+        # Q5_0 output_hc_* and Q4_0 blk.40.indexer.* (-67 MiB/tok read)
+        rules = (
+            [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q4_0" for s in DENSE_Q4]
+            + [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q5_0" for s in HC_TENSORS]
+            + [
+                r"^blk\.([0-9]|[1-3][0-9]|40)\.ffn_gate_inp\.weight$=Q8_0",
+                r"^blk\.40\.indexer\..*\.weight$=Q4_0",
+                r"^output_hc_(down|up)\.weight$=Q5_0",
+            ]
+        )
     elif profile == "gsq2-pro":
         # 95.3% BF16 GSQ2 experts + Q4_0 dense & hc_* + Q2_K/Q4_0 blk.40 MTP (~11.23 GiB)
         rules = [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q4_0" for s in DENSE_Q4 + HC_TENSORS]
@@ -61,7 +73,7 @@ def main():
     ap.add_argument("--input", required=True, help="Input GSQ shard-1 GGUF (*-00001-of-00002.gguf)")
     ap.add_argument("--ngram", required=True, help="Path to Qwen4-35B-A3B-ngram-Q8_0.gguf")
     ap.add_argument("--output-prefix", required=True, help="Output prefix (without -00001-of-00002.gguf)")
-    ap.add_argument("--profile", choices=["gsq3-pro", "gsq3-hcq5", "gsq2-pro", "gsq3-compact"], default="gsq3-pro")
+    ap.add_argument("--profile", choices=["gsq3-pro", "gsq3-hcq5", "gsq3-hcq5-q8r", "gsq2-pro", "gsq3-compact"], default="gsq3-pro")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     args = ap.parse_args()
 
