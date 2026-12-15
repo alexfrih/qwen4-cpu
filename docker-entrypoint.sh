@@ -56,7 +56,7 @@ elif [[ -f /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
 fi
 RAM_GB="$(( RAM_BYTES / 1073741824 ))"
 
-# Auto-pick AVX-512 (x86-64-v4 + VNNI + VBMI) vs AVX2 binary at runtime
+# Auto-pick AVX-512 (x86-64-v4 + VNNI + VBMI) -> AVX2+VNNI -> AVX2 binary at runtime
 ENGINE="/app/bin/qwen4-server-linux-x86_64-avx2"
 ISA="AVX2"
 if grep -qE '\bavx512f\b' /proc/cpuinfo 2>/dev/null && \
@@ -68,6 +68,11 @@ if grep -qE '\bavx512f\b' /proc/cpuinfo 2>/dev/null && \
    [[ -x /app/bin/qwen4-server-linux-x86_64-avx512 ]]; then
   ENGINE="/app/bin/qwen4-server-linux-x86_64-avx512"
   ISA="AVX-512"
+elif grep -qE '\bavx2\b' /proc/cpuinfo 2>/dev/null && \
+     grep -qE '\bavx_?vnni\b' /proc/cpuinfo 2>/dev/null && \
+     [[ -x /app/bin/qwen4-server-linux-x86_64-avx2-vnni ]]; then
+  ENGINE="/app/bin/qwen4-server-linux-x86_64-avx2-vnni"
+  ISA="AVX2+VNNI"
 fi
 
 if [[ "$THREADS" = "auto" ]]; then

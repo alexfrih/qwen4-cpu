@@ -1,0 +1,108 @@
+{
+  "benchmark": "qwen4_cpu_v120_i9_12900k",
+  "date": "2026-12-15",
+  "engine": "ik_llama.cpp@7d93f1eef + 15 C++/SIMD patches (portable Ubuntu 22.04 glibc <= 2.35 static C++)",
+  "hardware": {
+    "cpu": "Intel Core i9-12900K (8 P-cores pinned via taskset, AVX2 + AVX-VNNI, 0% GPU)",
+    "storage": "local NVMe SSD"
+  },
+  "avx2_vs_avx2_vnni_gsq3_hcq5_f32r": {
+    "portable_avx2_no_vnni": {
+      "chat_tg_tps": 17.8,
+      "code_tg_tps": 20.7,
+      "refactor_tg_tps": 26.2,
+      "ctx_2313_pp_tps": 76.2,
+      "ctx_2313_tg_tps": 12.7,
+      "ctx_5445_pp_tps": 71.4,
+      "ctx_5445_tg_tps": 18.8,
+      "rss_gib": 13.66
+    },
+    "portable_avx2_vnni": {
+      "chat_tg_tps": 19.8,
+      "code_tg_tps": 21.9,
+      "refactor_tg_tps": 27.4,
+      "ctx_2313_pp_tps": 108.5,
+      "ctx_2313_tg_tps": 16.8,
+      "ctx_5445_pp_tps": 110.0,
+      "ctx_5445_tg_tps": 17.4,
+      "rss_gib_after_32k_run_incl_ngram_file_cache": 15.42,
+      "rss_gib_16gb_preset_c8192": 13.57,
+      "rss_anon_gib_16gb_preset_c8192": 13.40
+    },
+    "identical_16gb_preset_rss_check_c8192_cache128": {
+      "portable_avx2_vmrss_gib": 13.57,
+      "portable_avx2_vnni_vmrss_gib": 13.57,
+      "delta_mib": 0.5
+    },
+    "measured_gains_pct": {
+      "chat_decode": 11.2,
+      "code_decode": 5.8,
+      "refactor_decode": 4.6,
+      "ctx_2313_prefill": 42.4,
+      "ctx_5445_prefill": 54.1
+    }
+  },
+  "watch_your_norms_token_alpha_ab_ser_4_040": {
+    "paper": "arXiv:2612.13386 (Ebing & Glavas, EMNLP 2026)",
+    "mtp_code_draft_acceptance": {
+      "legacy_renorm": "128/307 (41.7%)",
+      "token_alpha": "141/304 (46.4%)",
+      "delta_pp": 4.7
+    },
+    "code_eval_first_6_tasks_ab_swift_gsq3": {
+      "legacy_renorm_pass1": "2/6 (33%, >600s wall, turn-1 SyntaxError on task 3 & multi-turn stall on task 6)",
+      "token_alpha_pass1": "4/6 (67%, 283s wall, 2.1x faster wall-clock)"
+    }
+  },
+  "quasar_iq2_s_activeslim_plus_iq4_nl_ngram": {
+    "model": "Swift-Qwen4-QUASAR2S-HCQ5-F32R (11.79 GiB) + ngram-IQ4_NL (10.73 GiB) = 22.52 GiB total",
+    "baseline_model": "Swift-Qwen4-GSQ3-HCQ5-F32R (13.16 GiB) + ngram-Q8_0 (20.27 GiB) = 33.43 GiB total",
+    "disk_savings_gib": 10.91,
+    "rss_gib": 14.34,
+    "rss_delta_gib": -1.08,
+    "repacked_tensors": 653,
+    "speed_single_stream": {
+      "chat_tg_tps": 25.7,
+      "chat_gain_vs_gsq3_pct": 29.8,
+      "code_tg_tps": 29.2,
+      "code_gain_vs_gsq3_pct": 33.3,
+      "refactor_tg_tps": 27.1,
+      "ctx_2313_pp_tps": 101.6,
+      "ctx_2313_tg_tps": 29.0,
+      "ctx_5445_pp_tps": 106.4
+    },
+    "code_eval_10task_swift_h2h": {
+      "gsq3_hcq5_f32r_q8_ngram": {
+        "pass1": 5,
+        "pass2": 6,
+        "total": 10,
+        "avg_tps": 28.1
+      },
+      "quasar2s_hcq5_f32r_iq4nl_ngram": {
+        "pass1": 7,
+        "pass2": 7,
+        "total": 10,
+        "avg_tps": 33.4,
+        "peak_task_tps": 35.6
+      }
+    }
+  },
+  "agent_structured_json_plus_tools_patch15_13task": {
+    "before_patch15_swift_gsq3": {
+      "total": "11/13",
+      "std_structured_json_audit": "FAIL (0 tool calls, grammar blocked <tool_call>)",
+      "hard_fr_inbox_triage_json": "FAIL (0 tool calls, grammar blocked <tool_call>)"
+    },
+    "after_patch15_swift_gsq3": {
+      "total": "12/13 (std 6/7, hard 6/6)",
+      "std_structured_json_audit": "PASS (2 rounds, 1 tool call, valid structured_output)",
+      "hard_fr_inbox_triage_json": "PASS (3 rounds, 2 tool calls, strict JSON + FR all correct)",
+      "hard_long_context_multihop_73954_in_tok": "PASS (10 rounds, 9 tool calls, zero #3105 crash)"
+    },
+    "after_patch15_swift_quasar2s_iq4nl": {
+      "total": "11/13 (std 7/7, hard 4/6)",
+      "std_structured_json_audit": "PASS (4 rounds, 3 tool calls, valid structured_output)",
+      "hard_fr_inbox_triage_json": "PASS (3 rounds, 2 tool calls, strict JSON + FR all correct)"
+    }
+  }
+}

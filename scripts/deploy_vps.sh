@@ -3,7 +3,7 @@
 # Prebuilt binaries need glibc >= 2.35 (24.04+). Ubuntu 26.04 is the current VPS image that
 # satisfies that and avoids pip-vs-apt huggingface_hub fights (download GGUF with aria2/curl).
 # Usage:
-#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|gsq3-hcq5-q8r|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--parallel 1] [--code-vocab] [--draft-model PATH] [--spec-autotune] [--low-ram] [--full-vocab] [--no-webui] [--no-reasoning]
+#   sudo bash scripts/deploy_vps.sh [--variant base|swift] [--profile gsq3-hcq5|quasar2s|gsq3-hcq5-q8r|gsq3-pro|gsq2-pro|gsq3-compact] [--port 8080] [--api-key sk-...] [--parallel 1] [--code-vocab] [--draft-model PATH] [--spec-autotune] [--low-ram] [--full-vocab] [--no-webui] [--no-reasoning]
 set -euo pipefail
 
 VARIANT="base"
@@ -81,10 +81,14 @@ apt-get update -qq && apt-get install -y -qq build-essential cmake ninja-build g
 mkdir -p "$INSTALL_DIR/models" "$INSTALL_DIR/bin"
 
 echo "=== [2/5] Cloning & patching ik_llama.cpp ==="
+IK_COMMIT="${QWEN4_IK_COMMIT:-7d93f1eef231b2380844ebb5ea7ff73e5af6ef8c}"
 if [ ! -d "$INSTALL_DIR/ik_llama.cpp" ]; then
-  git clone --depth 1 -q https://github.com/ikawrakow/ik_llama.cpp.git "$INSTALL_DIR/ik_llama.cpp"
+  git clone --filter=blob:none -q https://github.com/ikawrakow/ik_llama.cpp.git "$INSTALL_DIR/ik_llama.cpp"
+  git -C "$INSTALL_DIR/ik_llama.cpp" checkout -q "$IK_COMMIT"
 else
   git -C "$INSTALL_DIR/ik_llama.cpp" checkout -- .
+  git -C "$INSTALL_DIR/ik_llama.cpp" fetch -q origin "$IK_COMMIT" || true
+  git -C "$INSTALL_DIR/ik_llama.cpp" checkout -q "$IK_COMMIT"
   rm -f "$INSTALL_DIR/ik_llama.cpp/src/graphs/qwen4_shortlist.h"
 fi
 python3 "$SCRIPT_DIR/patches/patch_ik_llama.py" "$INSTALL_DIR/ik_llama.cpp"
@@ -100,7 +104,20 @@ cmake -S "$INSTALL_DIR/ik_llama.cpp" -B "$INSTALL_DIR/ik_llama.cpp/build" -G Nin
 cmake --build "$INSTALL_DIR/ik_llama.cpp/build" -j "$THREADS" --target llama-cli llama-quantize llama-server >/tmp/ik_build.log 2>&1 &
 BUILD_PID=$!
 
-if [ "$PROFILE" = "gsq2-pro" ]; then
+NGRAM_NAME="Qwen4-35B-A3B-ngram-Q8_0.gguf"
+NGRAM_URL="https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+if [ "$PROFILE" = "quasar2s" ]; then
+  if [ "$VARIANT" = "swift" ]; then
+    SRC_HF_REPO="QUASAR-QAT/Swift-Qwen4-35B-A3B-GGUF"
+  else
+    SRC_HF_REPO="QUASAR-QAT/Qwen4-35B-A3B-GGUF"
+  fi
+  SRC_NAME="${MODEL_PREFIX}-35B-A3B-QUASAR-IQ2_S-00001-of-00002.gguf"
+  OUT_PRE="$INSTALL_DIR/models/${MODEL_PREFIX}-QUASAR2S-HCQ5-F32R"
+  NGRAM_NAME="Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
+  # QUASAR-QAT hosts the identical IQ4_NL n-gram shard (sha256: 284ea283...) as *-00002-of-00002.gguf
+  NGRAM_URL="https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-QUASAR-IQ2_S-00002-of-00002.gguf"
+elif [ "$PROFILE" = "gsq2-pro" ]; then
   SRC_NAME="${MODEL_PREFIX}-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
   OUT_PRE="$INSTALL_DIR/models/${MODEL_PREFIX}-GSQ2-ActiveSlim-Pro"
 elif [ "$PROFILE" = "gsq3-hcq5" ]; then
@@ -117,9 +134,9 @@ fi
 aria2c -q -x 16 -s 16 -k 16M --allow-overwrite=false -d "$INSTALL_DIR/models" -o "$SRC_NAME" \
   "https://huggingface.co/${SRC_HF_REPO}/resolve/main/$SRC_NAME" &
 P1=$!
-# Shard 2 (20.5B n-gram table) is byte-for-byte identical between base Qwen4 and Swift-Qwen4 (verified SHA-256)
-aria2c -q -x 16 -s 16 -k 16M --allow-overwrite=false -d "$INSTALL_DIR/models" -o "Qwen4-35B-A3B-ngram-Q8_0.gguf" \
-  "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf" &
+# Shard 2 (20.5B n-gram table) is byte-for-byte identical between base Qwen4 and Swift-Qwen4
+aria2c -q -x 16 -s 16 -k 16M --allow-overwrite=false -d "$INSTALL_DIR/models" -o "$NGRAM_NAME" \
+  "$NGRAM_URL" &
 P2=$!
 
 python3 "$SCRIPT_DIR/scripts/make_shortlist.py" --mode draft --tiktoken "$INSTALL_DIR/tiktoken.model" --output "$INSTALL_DIR/qwen4_sl_16k.bin"
@@ -135,7 +152,7 @@ echo "=== [4/5] Building $PROFILE ==="
 python3 "$SCRIPT_DIR/scripts/build_activeslim_pro.py" \
   --quantize-bin "$INSTALL_DIR/bin/llama-quantize" \
   --input "$INSTALL_DIR/models/$SRC_NAME" \
-  --ngram "$INSTALL_DIR/models/Qwen4-35B-A3B-ngram-Q8_0.gguf" \
+  --ngram "$INSTALL_DIR/models/$NGRAM_NAME" \
   --output-prefix "$OUT_PRE" \
   --profile "$PROFILE" \
   --threads "$THREADS"

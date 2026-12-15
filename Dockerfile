@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1
 # Cross-platform pure-CPU x86_64 container for Qwen4-35B-A3B (Linux x86_64 / Windows x86_64 Docker Desktop)
-# Bundles both portable AVX2 and AVX-512 engines (auto-selected at runtime via /proc/cpuinfo)
+# Bundles portable AVX2, AVX2+VNNI, and AVX-512 engines (auto-selected at runtime via /proc/cpuinfo)
 # plus the zero-dependency Web Chat and local web search.
 
 FROM ubuntu:22.04 AS runtime
 
 ARG REPO_SLUG=alexfrih/qwen4-cpu
-ARG RELEASE_TAG=v1.1.0
-ARG AVX2_SHA256=df72d66e85363e27367275583184496ac0609360f4a9295c125f3674a5710cd9
-ARG AVX512_SHA256=a2f5de8da1864da6ee8c36e4eb350ec8f9d1fc8d1787378b05a112d5603b5f80
+ARG RELEASE_TAG=v1.2.0
+ARG AVX2_SHA256=c7c6ac7dd76f631ab9b23251724a20d7db5c5fa78d029f2d668e785784842c3d
+ARG AVX2_VNNI_SHA256=52c5a7146accb3cc3daffa36b03a24457f2f38cc052539f6e5c2133b8149b1a8
+ARG AVX512_SHA256=db08959064b81dd5eb5b4386e436f037107272eb8c65c36a98ce8f93ba2e2734
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -36,8 +37,9 @@ RUN apt-get update -qq \
     && apt-get install -y -qq --no-install-recommends ca-certificates curl python3 libgomp1 \
     && mkdir -p /app/bin \
     && curl -fsSL "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/qwen4-server-linux-x86_64-avx2" -o /app/bin/qwen4-server-linux-x86_64-avx2 \
+    && curl -fsSL "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/qwen4-server-linux-x86_64-avx2-vnni" -o /app/bin/qwen4-server-linux-x86_64-avx2-vnni \
     && curl -fsSL "https://github.com/${REPO_SLUG}/releases/download/${RELEASE_TAG}/qwen4-server-linux-x86_64-avx512" -o /app/bin/qwen4-server-linux-x86_64-avx512 \
-    && printf '%s  /app/bin/qwen4-server-linux-x86_64-avx2\n%s  /app/bin/qwen4-server-linux-x86_64-avx512\n' "${AVX2_SHA256}" "${AVX512_SHA256}" | sha256sum -c - \
+    && printf '%s  /app/bin/qwen4-server-linux-x86_64-avx2\n%s  /app/bin/qwen4-server-linux-x86_64-avx2-vnni\n%s  /app/bin/qwen4-server-linux-x86_64-avx512\n' "${AVX2_SHA256}" "${AVX2_VNNI_SHA256}" "${AVX512_SHA256}" | sha256sum -c - \
     && chmod +x /app/bin/qwen4-server-* \
     && rm -rf /var/lib/apt/lists/*
 

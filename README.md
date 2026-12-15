@@ -18,7 +18,7 @@
   <a href="#cheapest-pure-cpu-vps-picks">Cheapest VPSs</a> &nbsp;&middot;&nbsp;
   <a href="#10-task-executable-coding-eval-live-on-2949mo-cx53">10-Task Eval</a> &nbsp;&middot;&nbsp;
   <a href="#honest-trade-offs-vs-stock-bf16">Trade-Offs</a> &nbsp;&middot;&nbsp;
-  <a href="#architecture--the-11-csimd-patches">Architecture</a>
+  <a href="#architecture--the-15-csimd-patches">Architecture</a>
 </p>
 
 ---
@@ -29,7 +29,7 @@ Run Alibaba's 56.4B-parameter `Qwen4-35B-A3B` at **13 to 85 tok/s** on ordinary 
 
 - **Half the RAM (or a quarter):** `14.0 GiB` active RAM (`7.6 GiB` in `--low-ram` mode vs `29.3 GiB` stock `Q4_K_M`), with the `20.3 GiB` sparse n-gram table streamed from NVMe.
 - **Real coding speed:** **13.2 tok/s** on an 8 GB €8.49/mo VPS (`2.3x` faster than stock 4-core `Q4_K_M` in `1/4` the RAM), **35.3 to 45.6 tok/s** (**71.5** refactor, **10/10 Pass@2** executed code eval) on €29.49/mo 32 GB, up to **84.6 tok/s** on DDR5 AVX-512.
-- **Zero-friction setup:** Prebuilt `AVX2`/`AVX-512` binaries (`v1.1.0`) for Linux `x86_64` and standalone 0-DLL Windows `.exe`, auto-build on macOS Apple Silicon, pre-converted weights on Hugging Face, built-in Web Chat with zero-key local web search, and an OpenAI `/v1` API.
+- **Zero-friction setup:** Prebuilt `AVX2`/`AVX2+VNNI`/`AVX-512` binaries (`v1.2.0`) for Linux `x86_64` and standalone 0-DLL Windows `.exe`, auto-build on macOS Apple Silicon, pre-converted weights on Hugging Face, built-in Web Chat with zero-key local web search, and an OpenAI `/v1` API.
 
 ## Live 1x Demo (0% GPU, Hetzner `cpx42`)
 
@@ -63,7 +63,7 @@ irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex
 # $env:QWEN4_VARIANT="swift"; irm https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.ps1 | iex
 ```
 
-Auto-detects RAM (`8 GB` / `16 GB` / `24 GB` / `32 GB+`), CPU ISA (`AVX-512`, `AVX2`, or Apple Silicon NEON), and Intel hybrid P-cores, fetches the SHA-256 verified engine ([GitHub Releases `v1.1.0`](https://github.com/alexfrih/qwen4-cpu/releases/tag/v1.1.0)) + pre-converted weights ([`alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF`](https://huggingface.co/alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF)), and opens Web Chat + OpenAI `/v1` API on `http://127.0.0.1:8080`.
+Auto-detects RAM (`8 GB` / `16 GB` / `24 GB` / `32 GB+`), CPU ISA (`AVX-512`, `AVX2+VNNI`, `AVX2`, or Apple Silicon NEON), and Intel hybrid P-cores, fetches the SHA-256 verified engine ([GitHub Releases `v1.2.0`](https://github.com/alexfrih/qwen4-cpu/releases/tag/v1.2.0)) + pre-converted weights ([`alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF`](https://huggingface.co/alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF)), and opens Web Chat + OpenAI `/v1` API on `http://127.0.0.1:8080`.
 *(Linux `x86_64` and Windows `x86_64`: 0s compile, zero external DLLs or Python pre-install needed. macOS Apple Silicon: run `brew install cmake` once for an automatic ~2m native build with macOS `-dple`/`-dexp` NVMe offloading enabled.)*
 
 **Once installed (relaunch anytime, check hardware, or call the API):**
@@ -87,7 +87,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 docker run -it --rm -p 127.0.0.1:8080:8080 -v qwen4-data:/data ghcr.io/alexfrih/qwen4-cpu:latest
 ```
 
-Bundles both portable `AVX2` and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e PARALLEL=4`, `-e CODE_VOCAB=1`, `-e SPEC_AUTOTUNE=1`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`, `-e REASONING=off`.
+Bundles portable `AVX2`, `AVX2+VNNI`, and `AVX-512` engines (auto-selected at runtime), respects cgroup RAM limits, supports offline restarts once `/data` is cached, and accepts `-e VARIANT=swift`, `-e API_KEY=...`, `-e PARALLEL=4`, `-e CODE_VOCAB=1`, `-e SPEC_AUTOTUNE=1`, `-e LOW_RAM=1`, `-e FULL_VOCAB=1`, `-e CTX=16384`, `-e REASONING=off`.
 
 ### 3. Remote Linux VPS (`systemd` or Zero-SSH `cloud-init`)
 
@@ -102,10 +102,10 @@ Or paste [cloud-init.yml](cloud-init.yml) into **Cloud config / User data** when
 
 | Platform | Method | Compile? | Runtime | Notes |
 |---|---|---:|---|---|
-| **Linux `x86_64`** (PC, server, VPS) | `curl \| bash` or Docker | **No (0s)** | Native `x86_64` | Prebuilt `AVX2` + `AVX-512` (`glibc >= 2.35`), 2 MiB HugePages, Intel P-core auto-pinning |
-| **Windows 10/11 `x86_64`** | `irm ... \| iex`, Docker, or WSL2 | **No (0s)** | Native `.exe` (0 DLLs) | Standalone UCRT `.exe` (no Visual C++ Redistributable, auto-bundles Python 3.12 if missing); Docker & WSL2 also verified under strict `7.8 GB` / `15 GB` caps |
+| **Linux `x86_64`** (PC, server, VPS) | `curl \| bash` or Docker | **No (0s)** | Native `x86_64` | Prebuilt `AVX2` + `AVX2+VNNI` + `AVX-512` (`glibc >= 2.35`), 2 MiB HugePages, Intel P-core auto-pinning |
+| **Windows 10/11 `x86_64`** | `irm ... \| iex`, Docker, or WSL2 | **No (0s)** | Native `.exe` (0 DLLs) | Standalone UCRT `.exe` (`avx2`, `avx2-vnni`, `avx512`; no Visual C++ Redistributable, auto-bundles Python 3.12 if missing); Docker & WSL2 also verified under strict `7.8 GB` / `15 GB` caps |
 | **macOS Apple Silicon** (M1-M6) | `curl \| bash` (`brew install cmake`) | ~2m auto | Native ARM64 CPU | Pure CPU NEON (`-DGGML_METAL=OFF`) + patched macOS `-dple`/`-dexp` NVMe offload (**`47.8–61.0 tok/s`** measured on M6); auto Low-RAM on <=16 GB Macs |
-| **Linux ARM64** (Ampere, Graviton, CAX) | `scripts/deploy_vps.sh` | ~60s source | Native ARM64 CPU | Source build (`v1.1.0` prebuilt binaries target `x86_64`) |
+| **Linux ARM64** (Ampere, Graviton, CAX) | `scripts/deploy_vps.sh` | ~60s source | Native ARM64 CPU | Source build (`v1.2.0` prebuilt binaries target `x86_64`) |
 
 All install paths include the zero-dependency **Web Chat** ([webui/server.py](webui/server.py)) with live `tok/s` / TTFT / cold-vs-warm prefix-cache telemetry, live RAM loading progress, and **zero-key local web search** ([webui/search.py](webui/search.py): Wikipedia, Hacker News, GitHub, StackOverflow, Google News RSS, MDN, Hugging Face, arXiv, plus optional `SEARXNG_URL` / `BRAVE_API_KEY` / `TAVILY_API_KEY`).
 
@@ -142,7 +142,7 @@ git clone https://github.com/alexfrih/qwen4-cpu.git && cd qwen4-cpu
 
 # Full from-source native LTO build + GSQ3-HCQ5-F32R conversion + systemd deploy:
 sudo bash scripts/deploy_vps.sh --profile gsq3-hcq5 --port 8080 --api-key "sk-$(openssl rand -hex 24)"
-# Optional flags: --variant swift, --profile gsq3-hcq5-q8r (-67 MiB/tok Q8_0 routers), --parallel 4, --code-vocab, --spec-autotune, --draft-model PATH, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
+# Optional flags: --variant swift, --profile quasar2s (QUASAR-QAT IQ2_S + 11.5 GB IQ4_NL n-gram, -10.9 GiB disk & +19-33% faster), --profile gsq3-hcq5-q8r (-67 MiB/tok Q8_0 routers), --parallel 4, --code-vocab, --spec-autotune, --draft-model PATH, --full-vocab, --low-ram, --no-reasoning, --ctx 8192 --cache-ram 128 (16 GB VPS), --ctx 262144 --cache-ram 4096 --no-reasoning (32 GB agents)
 ```
 
 **Lean OpenCode v2.5+ config (~2k base context instead of 13k default; matches `--ctx 262144 --no-reasoning`, use `"reasoning": true` and `"context": 32768` on default installs):**
@@ -247,6 +247,17 @@ Directly measured on local **Intel Core i9-12900K** (8 P-cores pinned, `38.6 GB/
 | **Footprint opt-ins (`gsq3-hcq5-q8r` + `--code-vocab` 96k)** | `18.70 tok/s` raw 1-tok (`F32R` + `142k`) | **`19.48` (`Q8R`) -> `20.03 tok/s`** (`Q8R+96k`, **`+7.1%`**) | `-67 MiB/tok` (`Q8_0` routers) + `-48 MiB/tok` (`96k` ASCII head) |
 | **Patched DFlash2 (`--draft-model`, Patch 10a+10b `p_min=0.35`)** | `14.54 / 17.38 / 20.60` (`p_min=0`) | **`17.18 / 18.45 / 25.25 tok/s`** (**`+6.2%` to `+22.6%`**) | Opt-in only (`+18.2%` chat, `+6.2%` code, `+22.6%` refactor): default `suffix:8+MTP` (`22.3 / 25.1 / 30.3`) stays faster on CPU |
 
+### `v1.2.0` Engine, Router Norm & `QUASAR-QAT` Measurements (`i9-12900K`, 0% GPU)
+
+Directly measured on **Intel Core i9-12900K** (8 P-cores pinned, portable Ubuntu 22.04 `glibc <= 2.35` static-C++ binaries, `0%` GPU; raw JSON: [benchmarks/results/v120_benchmarks_i9_12900k.json](benchmarks/results/v120_benchmarks_i9_12900k.json)):
+
+| `v1.2.0` Upgrade | Baseline | Measured Result | Notes |
+|---|---:|---:|---|
+| **Prebuilt `avx2-vnni` vs portable `avx2`** | `76.2 / 71.4` pp (`2.3k / 5.4k`), `17.8 / 20.7` short chat/code tg | **`108.5 / 110.0` pp** (**`+42.4% / +54.1%`**), **`19.8 / 21.9` tg** (**`+11.2% / +5.8%`**) | Auto-selected on Intel 12th–14th Gen / Core Ultra (`vpdpbusd`); identical `13.57 GiB` RSS on 16 GB preset (`5.4k` decode stays DRAM-bound: `18.8 -> 17.4 tok/s`) |
+| **Patch 2A/2B: *Watch Your Norms* Token-α (`arXiv:2612.13386`)** | `2/6` Pass@1 (`>600s` wall), `41.7%` MTP acc | **`4/6` Pass@1 (`283s`, `2.1x` wall)**, **`46.4%` MTP acc** (**`+4.7 pp`**) | Divides surviving `-ser` / `QWEN4_MTP_K` weights by original top-8 sum (zero extra sort) |
+| **Patch 15: `tools` + `response_format: json_schema`** | `0` tool calls (both JSON agent tasks failed, `11/13`) | **Both pass with tool calls** (**`12/13`**, **`6/6` hard** incl. 74k-tok multihop) | Allows tool calls OR schema-conformant JSON instead of banning `<tool_call>` |
+| **Opt-in `--profile quasar2s` (`QUASAR-QAT IQ2_S` + `IQ4_NL` n-gram)** | `33.43 GiB` disk, `28.1 tok/s` (`5/10` Pass@1 Swift) | **`22.52 GiB` (`-10.9 GiB`)**, **`33.4 tok/s`** (**`+18.9%`**, **`7/10` Pass@1**), **`25.7–29.2`** single-prompt (**`+30–33%`**) | `-1.08 GiB` RSS, `653` repacked `_R4`/`_R8` tensors, `7/7` std agent tasks |
+
 ---
 
 ## Cheapest Pure-CPU VPS Picks
@@ -334,14 +345,14 @@ python3 benchmarks/code_eval.py --url http://127.0.0.1:8080/v1/chat/completions 
 
 ---
 
-## Architecture & The 11 C++/SIMD Patches
+## Architecture & The 15 C++/SIMD Patches
 
-All 11 patches live in a single reproducible script ([patches/patch_ik_llama.py](patches/patch_ik_llama.py)):
+All 15 patches live in a single reproducible script ([patches/patch_ik_llama.py](patches/patch_ik_llama.py), rebased onto `ik_llama.cpp@7d93f1eef`):
 
 | # | CPU Bottleneck | Patch | Effect |
 |---:|---|---|---|
-| 1 | 82% of per-token RAM reads come from the dense trunk | Surgical `COPY` + `--custom-q` (`llama-quantize.cpp`) | Keeps 256 GSQ3 experts + `F32` routers intact (or opt-in `gsq3-hcq5-q8r`); repacks trunk to `Q4_0_R8` & `hc_*` to `Q5_0_R4` (`13.16 GiB`) |
-| 2 | Running 8/8 experts on trivial syntax tokens | CPU `-ser` + `O(16*256)` partial top-k (`llama-build-context.cpp`, `ggml.c`) | 4 experts on easy tokens, 8 on hard ones (`16x` faster selection than bubble sort) |
+| 1 | 82% of per-token RAM reads come from the dense trunk | Surgical `COPY` + `--custom-q` (`llama-quantize.cpp`) | Keeps 256 GSQ3 or QUASAR-QAT experts + `F32` routers intact (or opt-in `gsq3-hcq5-q8r`); repacks trunk to `Q4_0_R8` & `hc_*` to `Q5_0_R4` (`13.16 GiB` GSQ3, `11.79 GiB` QUASAR `IQ2_S`) |
+| 2 | Running 8/8 experts on trivial syntax tokens & norm overshoot | CPU `-ser` + `O(k*256)` partial top-k + *Watch Your Norms* Token-α (`arXiv:2612.13386`, `llama-build-context.cpp`, `ggml.c`) | Preserves un-thresholded top-8 sum at `[k..2k)` for zero-sort Token-α normalization (`+4.7 pp` MTP acc, `2x` Pass@1 on Swift coding A/B) |
 | 3 | DTLB thrashing across 3.4M 4 KB pages | Linux `MADV_HUGEPAGE` on `>= 2 MiB` buffers (`ggml-backend.cpp`) | Active weights sit in 2 MiB `AnonHugePages` |
 | 4 | Slow MTP drafting on full 248k head & 8 experts | Lossless `QWEN4_MTP_K=2` + `16k` draft shortlist (`qwen4_shortlist.h`, `build_qwen4exp.cpp`) | `15.16x` smaller draft head, `2.24x` faster drafting, 0% math drift |
 | 5 | Cold OpenMP spin-down across 40 MoE layers | `suffix:8 + mtp:4`, `-dple`, `Q8_0` KV, `GOMP_SPINCOUNT=300000` | Warm threads, 20.3 GiB n-gram on NVMe, `14.02 GiB` RSS |
@@ -351,6 +362,10 @@ All 11 patches live in a single reproducible script ([patches/patch_ik_llama.py]
 | 9 | Scalar AVX2 DeltaNet + L3-polluting checkpoints + 248k head + macOS `-dple`/`-dexp` disabled upstream | AVX2 DeltaNet + `_mm256/512_stream_ps` NT checkpoints + zero-pad `LatinPure 142k` + AVX-512 fallbacks + macOS `__APPLE__` `-dple`/`-dexp` `madvise` | Avoids RFO DRAM traffic & L3 eviction, `-117 MiB/tok` head bandwidth, cuts macOS RAM from `34.2 -> 14.5 GiB` (`10x` faster boot, `2.3x` faster decode) |
 | 10 | DFlash/DFlash2 breaks with target shortlists & over-drafts prose | `16k` `Q4_0_R8` draft shortlist (`build_dflash.cpp`) + `p_min` lattice early-stop (`speculative-dflash-impl.h`) | Fixes DFlash2 alongside `QWEN4_SHORTLIST_FILE`, cuts draft head `15.16x` (`18 MiB`), `+6.2%` to `+22.6%` DFlash2 speed via `p_min=0.35` (opt-in `--draft-model`) |
 | 11 | Scalar Pass-1 L1 spills & 6-op clamp in AVX2 DeltaNet prefill | Register-tiled AVX2+FMA `iqk_fused_delta_net_rows` (`iqk_mul_mat.cpp`) | Keeps `kRows=32` accumulators in 8 YMM regs; `+11.3%` to `+13.5%` faster 3k prefill on AVX2 (`114.4 -> 129.8 tok/s` server, `130.8 -> 145.6` CLI) |
+| 12 | CPU `GGML_ABORT` crash above ~2k context (`ik_llama.cpp #3105`) | Adaptive `32/8/1` thread grain in `iqk_indexer_topk` (`iqk_mul_mat.cpp`) | Handles Qwen4 pooled keys (`ceil(n_kv/4)`) not divisible by 32 during decode/MTP (fixes crashes on 75% of context lengths `> 2048`) |
+| 13 | NUMA affinity overwrites caller `numactl`/`taskset` mask (`#3171`) | Intersect & restore `g_state.numa.cpuset` (`ggml.c`) | Preserves multi-CCD / P-core pinning under `--numa` |
+| 14 | Hardcoded `3*n_pad` QSA sparse-gather crossover (`#3174`) | Configurable `QWEN4_QSA_RATIO` override (`build_qwen4exp.cpp`) | Defaults to `3`; tunable for long-context CPU prefill |
+| 15 | `response_format: json_schema` bans `<tool_call>` in agent loops | Combined `tools` OR `json_schema` PEG choice (`chat-auto-parser-generator.cpp`) | Fixes 0-tool-call hallucination in structured-output agents (both JSON agent tasks pass with real tool calls) |
 
 <details>
 <summary>View full inference pipeline diagram (<code>assets/architecture.png</code>)</summary>
@@ -372,7 +387,7 @@ All 11 patches live in a single reproducible script ([patches/patch_ik_llama.py]
 
 ## Credits & License
 
-Built on top of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Alibaba Qwen Team), [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (UkisAI, optional `--variant swift`), [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (ISTA-DASLab), and [`ikawrakow/ik_llama.cpp`](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow).
+Built on top of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Alibaba Qwen Team), [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) (UkisAI, optional `--variant swift`), [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (ISTA-DASLab), [`QUASAR-QAT/Qwen4-35B-A3B-GGUF`](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-GGUF) (QUASAR-QAT, optional `--profile quasar2s`), and [`ikawrakow/ik_llama.cpp`](https://github.com/ikawrakow/ik_llama.cpp) (Iwan Kawrakow).
 
 MIT License: see [LICENSE](LICENSE).
 

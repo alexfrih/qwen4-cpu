@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Patches ik_llama.cpp with 11 CPU-first optimizations for Qwen4-35B-A3B:
+Patches ik_llama.cpp with 15 CPU-first optimizations for Qwen4-35B-A3B:
   1. Surgical COPY + --custom-q (with --imatrix support) in src/llama-quantize.cpp
      -> Builds ActiveSlim-Pro models in ~15-30s without touching the 256 GSQ experts.
-  2. CPU Smart Expert Reduction (-ser min,thresh):
+  2. CPU Smart Expert Reduction (-ser min,thresh) + Watch Your Norms Token-alpha (arXiv:2612.13386):
      -> Re-enables ggml_top_k_thresh in src/llama-build-context.cpp
-     -> Replaces O(256^2) bubble sort in ggml/src/ggml.c with O(16*256) partial top-k (16x faster).
+     -> Replaces O(256^2) bubble sort in ggml/src/ggml.c with O(k*256) partial top-k and preserves
+        the un-thresholded top-k indices at [k..2k) so Token-alpha divides kept expert weights by
+        the original training top-k probability sum (eliminating renormalization norm overshoot with
+        zero extra sort; set QWEN4_SER_RENORM=1 to compare legacy renormalization).
   3. Linux 2 MB Transparent Huge Pages (MADV_HUGEPAGE) in ggml/src/ggml-backend.cpp
      -> Activates THP on >= 2 MiB CPU weight allocations (--no-mmap), slashing DTLB misses across 256 experts.
   4. Zero-pad AVX2/AVX-512 shortlist (src/graphs/qwen4_shortlist.h + src/llama.cpp):
@@ -33,6 +36,17 @@ Patches ik_llama.cpp with 11 CPU-first optimizations for Qwen4-35B-A3B:
  11. AVX2+FMA register-tiled iqk_fused_delta_net_rows in ggml/src/iqk/iqk_mul_mat.cpp:
      -> Keeps kRows=32 Pass-1 accumulators and v_new in 8 YMM registers (zero L1 spill) and replaces
         6-op bitwise clamps with _mm256_max_ps/_mm256_min_ps during prefill (n_tokens >= 32 on AVX2).
+ 12. CPU Qwen4 long-context indexer crash fix (ik_llama.cpp #3105) in ggml/src/iqk/iqk_mul_mat.cpp:
+     -> Handles pooled indexer keys whose length (ceil(n_kv/4)) is not a multiple of 32 when q->ne[2] < nth
+        instead of returning false and triggering GGML_ABORT above ~2k context.
+ 13. NUMA affinity cpuset intersection fix (ik_llama.cpp #3171) in ggml/src/ggml.c:
+     -> Intersects set_numa_thread_affinity() with caller g_state.numa.cpuset and restores it in
+        clear_numa_thread_affinity() so numactl/taskset core pinning is preserved on multi-CCD EPYC.
+ 14. Configurable QSA sparse-gather crossover (QWEN4_QSA_RATIO) in src/graphs/build_qwen4exp.cpp.
+ 15. Fix tools + response_format json_schema mutual exclusion in common/chat-auto-parser-generator.cpp:
+     -> When an agent sends both `tools` (tool_choice=auto) and `response_format: json_schema`,
+        allow either valid tool calls OR a schema-conformant JSON reply instead of banning tool calls
+        at the grammar sampler level (fixes 0-tool-call hallucination in structured-output agents).
 """
 import pathlib
 import sys
@@ -107,30 +121,131 @@ if "custom_copy_hit" not in qsrc:
     _write(q_cpp, qsrc)
     print("[1/9] Patched src/llama-quantize.cpp (surgical COPY + --custom-q)")
 
-# 2A. src/llama-build-context.cpp: re-enable CPU Smart Expert Reduction (-ser)
+# 2A. src/llama-build-context.cpp: re-enable CPU Smart Expert Reduction (-ser) + Watch Your Norms Token-alpha (arXiv:2612.13386)
 bc_cpp = IK_DIR / "src/llama-build-context.cpp"
 bcsrc = _read(bc_cpp)
-old_topk = (
+if "#include <cstdlib>" not in bcsrc and "#include <algorithm>" in bcsrc:
+    bcsrc = bcsrc.replace("#include <algorithm>", "#include <algorithm>\n#include <cstdlib>", 1)
+old_topk_block = (
+    "    // select experts\n"
+    "    if (selected_experts == nullptr) {\n"
+    "        const bool grouped_routing = lctx.cparams.grouped_expert_routing &&\n"
+    "                (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_BAILINGMOE3);\n"
+    "        if (grouped_routing && n_tokens > 0) {\n"
+    "            auto& hparams = lctx.model.hparams;\n"
+    "            selected_experts = ggml_grouped_topk(ctx, selection_probs, hparams.n_expert_groups, hparams.n_group_used, 2, n_expert_used);\n"
+    "        } else {\n"
     "            //selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used,\n"
     "            //        lctx.cparams.min_experts, lctx.cparams.thresh_experts); // [n_expert_used, n_tokens]\n"
-    "            selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]"
+    "            selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used); // [n_expert_used, n_tokens]\n"
+    "        }\n"
+    "    }"
 )
-if old_topk in bcsrc:
-    new_topk = (
-        "            if (lctx.cparams.min_experts > 0 && lctx.cparams.thresh_experts > 0.0f) {\n"
-        "                selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used,\n"
-        "                        lctx.cparams.min_experts, lctx.cparams.thresh_experts);\n"
-        "            } else {\n"
-        "                selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used);\n"
-        "            }"
+if old_topk_block in bcsrc:
+    new_topk_block = (
+        "    // select experts\n"
+        "    bool ser_active = false;\n"
+        "    if (selected_experts == nullptr) {\n"
+        "        const bool grouped_routing = lctx.cparams.grouped_expert_routing &&\n"
+        "                (lctx.model.arch == LLM_ARCH_BAILINGMOE2 || lctx.model.arch == LLM_ARCH_BAILINGMOE3);\n"
+        "        const bool is_qwen4_mtp_layer = lctx.model.arch == LLM_ARCH_QWEN4EXP &&\n"
+        "                lctx.model.hparams.nextn_predict_layers > 0 &&\n"
+        "                il >= (int)(lctx.model.hparams.n_layer - lctx.model.hparams.nextn_predict_layers);\n"
+        "        const char * mtp_k_env = is_qwen4_mtp_layer ? std::getenv(\"QWEN4_MTP_K\") : nullptr;\n"
+        "        const int mtp_k_cap = (mtp_k_env && std::atoi(mtp_k_env) > 0) ? std::atoi(mtp_k_env) : 0;\n"
+        "        if (grouped_routing && n_tokens > 0) {\n"
+        "            auto& hparams = lctx.model.hparams;\n"
+        "            selected_experts = ggml_grouped_topk(ctx, selection_probs, hparams.n_expert_groups, hparams.n_group_used, 2, n_expert_used);\n"
+        "        } else if (mtp_k_cap > 0 && mtp_k_cap < n_expert_used) {\n"
+        "            // Lossless fast-MTP draft cap with Token-alpha normalization over full training top-k\n"
+        "            selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used, mtp_k_cap, 1.01f);\n"
+        "            ser_active = true;\n"
+        "        } else if (lctx.cparams.min_experts > 0 && lctx.cparams.thresh_experts > 0.0f) {\n"
+        "            selected_experts = ggml_top_k_thresh(ctx, selection_probs, n_expert_used,\n"
+        "                    lctx.cparams.min_experts, lctx.cparams.thresh_experts);\n"
+        "            ser_active = true;\n"
+        "        } else {\n"
+        "            selected_experts = ggml_top_k(ctx, selection_probs, n_expert_used);\n"
+        "        }\n"
+        "    }"
     )
-    _write(bc_cpp, bcsrc.replace(old_topk, new_topk, 1))
-    print("[2a/9] Patched src/llama-build-context.cpp (enabled CPU -ser)")
+    bcsrc = bcsrc.replace(old_topk_block, new_topk_block, 1)
 
-# 2B. ggml/src/ggml.c: O(16*256) partial top-k selection instead of O(256^2) bubble sort
+    old_norm_sum = (
+        "    if (norm_w) {\n"
+        "        weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);\n"
+        "\n"
+        "        ggml_tensor * weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]\n"
+        "        cb(weights_sum, \"ffn_moe_weights_sum\", il);"
+    )
+    assert old_norm_sum in bcsrc, "Missing norm_w weights_sum anchor in llama-build-context.cpp"
+    new_norm_sum = (
+        "    if (norm_w) {\n"
+        "        weights = ggml_reshape_2d(ctx, weights, n_expert_used, n_tokens);\n"
+        "\n"
+        "        ggml_tensor * weights_sum = nullptr;\n"
+        "        const char * legacy_renorm = std::getenv(\"QWEN4_SER_RENORM\");\n"
+        "        const bool use_token_alpha = ser_active &&\n"
+        "                !(legacy_renorm && legacy_renorm[0] == '1') &&\n"
+        "                selected_experts->view_src != nullptr &&\n"
+        "                selected_experts->view_src->op == GGML_OP_ARGSORT_THRESH &&\n"
+        "                n_expert >= 2 * n_expert_used;\n"
+        "        if (use_token_alpha) {\n"
+        "            // Watch Your Norms (arXiv:2612.13386) Token-alpha: divide surviving expert weights by the\n"
+        "            // original training top-k probability sum instead of the surviving top-r sum (zero extra sort).\n"
+        "            ggml_tensor * full_topk = nullptr;\n"
+        "            if (gate_inp && gate_inp->buffer && ggml_backend_buffer_is_host(gate_inp->buffer)) {\n"
+        "                full_topk = ggml_view_4d(ctx, selected_experts->view_src,\n"
+        "                        n_expert_used, selected_experts->ne[1], selected_experts->ne[2], selected_experts->ne[3],\n"
+        "                        selected_experts->nb[1], selected_experts->nb[2], selected_experts->nb[3],\n"
+        "                        (size_t)n_expert_used * selected_experts->nb[0]);\n"
+        "            } else {\n"
+        "                full_topk = ggml_top_k(ctx, selection_probs, n_expert_used);\n"
+        "            }\n"
+        "            ggml_tensor * full_weights = ggml_get_rows(ctx,\n"
+        "                    ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), full_topk);\n"
+        "            full_weights = ggml_reshape_2d(ctx, full_weights, n_expert_used, n_tokens);\n"
+        "            weights_sum = ggml_sum_rows(ctx, full_weights); // [1, n_tokens]\n"
+        "        } else {\n"
+        "            weights_sum = ggml_sum_rows(ctx, weights); // [1, n_tokens]\n"
+        "        }\n"
+        "        cb(weights_sum, \"ffn_moe_weights_sum\", il);"
+    )
+    bcsrc = bcsrc.replace(old_norm_sum, new_norm_sum, 1)
+    _write(bc_cpp, bcsrc)
+    print("[2a/15] Patched src/llama-build-context.cpp (CPU -ser + Watch Your Norms Token-alpha)")
+
+# 2B. ggml/src/ggml.c: O(k*256) partial top-k selection + save un-thresholded top-k at [k..2k) for Token-alpha
 ggml_c = IK_DIR / "ggml/src/ggml.c"
 gsrc = _read(ggml_c)
+old_tkt_create = (
+    "    } else {\n"
+    "        result = ggml_argsort_thresh(ctx, a, min_entries, thresh);\n"
+    "    }"
+)
+if old_tkt_create in gsrc and "ggml_set_op_params_i32(result, 2, k);" not in gsrc:
+    new_tkt_create = (
+        "    } else {\n"
+        "        result = ggml_argsort_thresh(ctx, a, min_entries, thresh);\n"
+        "        ggml_set_op_params_i32(result, 2, k);\n"
+        "    }"
+    )
+    gsrc = gsrc.replace(old_tkt_create, new_tkt_create, 1)
+
 old_bub = (
+    "    int min_entries = ggml_get_op_params_i32(dst, 0);\n"
+    "    float thresh    = ggml_get_op_params_f32(dst, 1);\n"
+    "\n"
+    "    //if (ith == 0) printf(\"%s: min_entries = %d, thresh = %g\\n\", __func__, min_entries, (double)thresh);\n"
+    "\n"
+    "    for (int64_t i = ith; i < nr; i += nth) {\n"
+    "        int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);\n"
+    "        const float * src_data = (float *)((char *) src0->data + i*nb01);\n"
+    "\n"
+    "        for (int64_t j = 0; j < ne0; j++) {\n"
+    "            dst_data[j] = j;\n"
+    "        }\n"
+    "\n"
     "        // C doesn't have a functional sort, so we do a bubble sort instead\n"
     "        for (int64_t j = 0; j < ne0; j++) {\n"
     "            for (int64_t k = j + 1; k < ne0; k++) {\n"
@@ -147,8 +262,21 @@ old_bub = (
 )
 if old_bub in gsrc:
     new_bub = (
-        "        // Fast partial top-16 selection (16x faster than O(256^2) bubble sort for MoE k<=16)\n"
-        "        const int64_t n_lim = ne0 < 16 ? ne0 : 16;\n"
+        "    int min_entries = ggml_get_op_params_i32(dst, 0);\n"
+        "    float thresh    = ggml_get_op_params_f32(dst, 1);\n"
+        "    int k_orig      = ggml_get_op_params_i32(dst, 2);\n"
+        "    if (k_orig <= 0 || k_orig > ne0) k_orig = (int)(ne0 < 16 ? ne0 : 16);\n"
+        "\n"
+        "    for (int64_t i = ith; i < nr; i += nth) {\n"
+        "        int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);\n"
+        "        const float * src_data = (float *)((char *) src0->data + i*nb01);\n"
+        "\n"
+        "        for (int64_t j = 0; j < ne0; j++) {\n"
+        "            dst_data[j] = j;\n"
+        "        }\n"
+        "\n"
+        "        // Fast partial top-k selection (32x faster than O(256^2) bubble sort for MoE k=8)\n"
+        "        const int64_t n_lim = k_orig;\n"
         "        for (int64_t j = 0; j < n_lim; j++) {\n"
         "            int64_t best = j;\n"
         "            float best_v = src_data[dst_data[j]];\n"
@@ -162,11 +290,17 @@ if old_bub in gsrc:
         "                dst_data[best] = tmp;\n"
         "            }\n"
         "        }\n"
+        "        // Preserve un-thresholded top-k at [k_orig..2*k_orig) for Token-alpha denominator\n"
+        "        if (ne0 >= 2 * n_lim) {\n"
+        "            for (int64_t j = 0; j < n_lim; ++j) {\n"
+        "                dst_data[n_lim + j] = dst_data[j];\n"
+        "            }\n"
+        "        }\n"
         "        float max_value = src_data[dst_data[0]];\n"
         "        for (int j = min_entries; j < n_lim; ++j) {"
     )
     _write(ggml_c, gsrc.replace(old_bub, new_bub, 1))
-    print("[2b/9] Patched ggml/src/ggml.c (16x faster partial top-k for -ser)")
+    print("[2b/15] Patched ggml/src/ggml.c (partial top-k + Token-alpha un-thresholded top-k save)")
 
 # 3. ggml/src/ggml-backend.cpp: Linux 2 MB Transparent Huge Pages (MADV_HUGEPAGE)
 be_cpp = IK_DIR / "ggml/src/ggml-backend.cpp"
@@ -387,19 +521,11 @@ if "qwen4_sl_init_slot" not in lsrc:
     _write(l_cpp, lsrc.replace(needle, repl, 1))
     print("[4/9] Patched src/llama.cpp + wrote src/graphs/qwen4_shortlist.h")
 
-# 5. src/graphs/build_qwen4exp.cpp: wire shortlists + lossless QWEN4_MTP_K draft cap
+# 5. src/graphs/build_qwen4exp.cpp: wire shortlists (QWEN4_MTP_K is now applied via Token-alpha in Patch 2A)
 q4_cpp = IK_DIR / "src/graphs/build_qwen4exp.cpp"
 q4src = _read(q4_cpp)
 if "qwen4_shortlist.h" not in q4src:
     q4src = '#include "qwen4_shortlist.h"\n' + q4src
-    old_moe = "                    n_expert, n_expert_used,"
-    assert old_moe in q4src, "Missing n_expert_used anchor in build_qwen4exp.cpp"
-    new_moe = (
-        "                    n_expert, (is_mtp && std::getenv(\"QWEN4_MTP_K\") && std::atoi(std::getenv(\"QWEN4_MTP_K\")) > 0) "
-        "? std::min((int32_t)n_expert_used, (int32_t)std::atoi(std::getenv(\"QWEN4_MTP_K\"))) : n_expert_used,"
-    )
-    q4src = q4src.replace(old_moe, new_moe, 1)
-
     old_call = "cur = llm_build_lora_mm(lctx, ctx0, model.output, cur);"
     old_mtp_call = "cur = llm_build_lora_mm(lctx, ctx0, mtp_output, cur);"
     tgt_call = (
@@ -1755,4 +1881,184 @@ if "QWEN4_AVX2_DELTANET_ROWS" not in iqksrc:
             }
             (void)v_new_buf; (void)v_prime; (void)out_val;"""
         _write(iqk_mm, iqksrc.replace(old_dn_rows, new_dn_rows, 1))
-        print("[11/11] Patched ggml/src/iqk/iqk_mul_mat.cpp (AVX2 register-tiled iqk_fused_delta_net_rows)")
+        print("[11/15] Patched ggml/src/iqk/iqk_mul_mat.cpp (AVX2 register-tiled iqk_fused_delta_net_rows)")
+
+# 12. ggml/src/iqk/iqk_mul_mat.cpp: Fix CPU GGML_ABORT crash when pooled indexer keys k->ne[1] % 32 != 0
+#     (upstream ik_llama.cpp #3105: Qwen4 pooled keys have ne[1]=ceil(n_kv/4), which is only a multiple of 8,
+#     causing 75% of context lengths > 2048 to crash during single-token/MTP decode when q->ne[2] < nth).
+iqksrc = _read(iqk_mm)
+old_idx_32 = """    if (k->ne[1] % 32 != 0) return false; // we can assume cache size is a multiple of at least 32
+    int n32 = k->ne[1] / 32;
+
+    // We have more than 1 thread per q row
+    // To not make it too complicated, let's just have all threads process the same row
+
+    int npt = (n32 + nth - 1)/nth;
+    int ith_mid = nth;
+    int n_this_thread = npt;
+    int first = ith*npt;
+    if (npt*nth > n32) {
+        ith_mid = n32 - nth*(npt - 1);
+        if (ith >= ith_mid) {
+            --n_this_thread;
+            first = ith_mid*npt + (ith - ith_mid)*n_this_thread;
+        }
+    }
+    n_this_thread *= 32;
+    first *= 32;"""
+if old_idx_32 in iqksrc:
+    new_idx_32 = """    // QWEN4_INDEXER_TOPK_TAIL (#3105): Qwen4 pooled indexer keys have ne[1]=ceil(n_kv/4) (multiple of 8, not 32).
+    const int n_total_k = (int) k->ne[1];
+    const int grain = (n_total_k % 32 == 0) ? 32 : ((n_total_k % 8 == 0) ? 8 : 1);
+    const int n_chunks = n_total_k / grain;
+
+    // We have more than 1 thread per q row
+    // To not make it too complicated, let's just have all threads process the same row
+
+    int npt = (n_chunks + nth - 1)/nth;
+    int ith_mid = nth;
+    int n_this_thread = npt;
+    int first = ith*npt;
+    if (npt*nth > n_chunks) {
+        ith_mid = n_chunks - nth*(npt - 1);
+        if (ith >= ith_mid) {
+            --n_this_thread;
+            first = ith_mid*npt + (ith - ith_mid)*n_this_thread;
+        }
+    }
+    n_this_thread *= grain;
+    first *= grain;"""
+    _write(iqk_mm, iqksrc.replace(old_idx_32, new_idx_32, 1))
+    print("[12/15] Patched ggml/src/iqk/iqk_mul_mat.cpp (fixed CPU iqk_indexer_topk non-32-multiple crash #3105)")
+
+# 13. ggml/src/ggml.c: Preserve caller numactl/taskset affinity in set/clear_numa_thread_affinity (#3171)
+gsrc = _read(ggml_c)
+old_numa_set = """    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
+    CPU_ZERO_S(setsize, cpus);
+    for (size_t i = 0; i < node->n_cpus; ++i) {
+        CPU_SET_S(node->cpus[i], setsize, cpus);
+    }
+
+    rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);"""
+if old_numa_set in gsrc:
+    new_numa_set = """    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
+    CPU_ZERO_S(setsize, cpus);
+    int n_intersect = 0;
+    for (size_t i = 0; i < node->n_cpus; ++i) {
+        if (node->cpus[i] < CPU_SETSIZE && CPU_ISSET(node->cpus[i], &g_state.numa.cpuset)) {
+            CPU_SET_S(node->cpus[i], setsize, cpus);
+            ++n_intersect;
+        }
+    }
+    if (n_intersect == 0) {
+        for (size_t i = 0; i < node->n_cpus; ++i) {
+            CPU_SET_S(node->cpus[i], setsize, cpus);
+        }
+    }
+
+    rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);"""
+    gsrc = gsrc.replace(old_numa_set, new_numa_set, 1)
+
+    old_numa_clr = """    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
+    CPU_ZERO_S(setsize, cpus);
+    for (unsigned i = 0; i < g_state.numa.total_cpus; ++i) {
+        CPU_SET_S(i, setsize, cpus);
+    }
+
+    int rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);"""
+    if old_numa_clr in gsrc:
+        new_numa_clr = """    if (CPU_COUNT(&g_state.numa.cpuset) > 0) {
+        int rv = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &g_state.numa.cpuset);
+        if (rv) {
+            fprintf(stderr, "warning: pthread_setaffinity_np() failed: %s\\n", strerror(rv));
+        }
+        return;
+    }
+
+    cpu_set_t * cpus = CPU_ALLOC(g_state.numa.total_cpus);
+    CPU_ZERO_S(setsize, cpus);
+    for (unsigned i = 0; i < g_state.numa.total_cpus; ++i) {
+        CPU_SET_S(i, setsize, cpus);
+    }
+
+    int rv = pthread_setaffinity_np(pthread_self(), setsize, cpus);"""
+        gsrc = gsrc.replace(old_numa_clr, new_numa_clr, 1)
+    _write(ggml_c, gsrc)
+    print("[13/15] Patched ggml/src/ggml.c (NUMA cpuset intersection & restore #3171)")
+
+# 14. src/graphs/build_qwen4exp.cpp: Configurable QSA dense-vs-sparse gather crossover (QWEN4_QSA_RATIO, #3174)
+q4src = _read(q4_cpp)
+old_qsa_3 = "    if (3*n_pad > bctx.n_kv) {"
+if old_qsa_3 in q4src and "QWEN4_QSA_RATIO" not in q4src:
+    new_qsa_3 = (
+        "    const int qsa_min_ratio = (std::getenv(\"QWEN4_QSA_RATIO\") && std::atoi(std::getenv(\"QWEN4_QSA_RATIO\")) > 0)\n"
+        "        ? std::atoi(std::getenv(\"QWEN4_QSA_RATIO\")) : 3;\n"
+        "    if (qsa_min_ratio*n_pad > bctx.n_kv) {"
+    )
+    q4src = q4src.replace(old_qsa_3, new_qsa_3, 1)
+    old_qsa_host = "int n_kv_min = ggml_backend_buffer_is_host(kv_self.k_l[il]->buffer) ? 3*n_pad : 8*n_pad;"
+    if old_qsa_host in q4src:
+        new_qsa_host = (
+            "const int qsa_host_ratio = (std::getenv(\"QWEN4_QSA_RATIO\") && std::atoi(std::getenv(\"QWEN4_QSA_RATIO\")) > 0)\n"
+            "                    ? std::atoi(std::getenv(\"QWEN4_QSA_RATIO\")) : 3;\n"
+            "                int n_kv_min = ggml_backend_buffer_is_host(kv_self.k_l[il]->buffer) ? qsa_host_ratio*n_pad : 8*n_pad;"
+        )
+        q4src = q4src.replace(old_qsa_host, new_qsa_host, 1)
+    _write(q4_cpp, q4src)
+    print("[14/15] Patched src/graphs/build_qwen4exp.cpp (QWEN4_QSA_RATIO sparse-gather crossover #3174)")
+
+# 15. common/chat-auto-parser-generator.cpp: Allow tool calls alongside response_format json_schema
+#     Previously `if (has_response_format) ... else if (has_tools ...)` discarded tool parsing & banned
+#     `<tool_call>` at the grammar sampler level whenever an agent sent both tools and json_schema.
+ap_cpp = IK_DIR / "common/chat-auto-parser-generator.cpp"
+if ap_cpp.exists():
+    apsrc = _read(ap_cpp)
+    old_rf_branch = """        if (has_response_format) {
+            auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            parser = ctx.reasoning_parser + p.space() + p.choice({
+                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                response_format
+            }) + p.end();
+            pure_content = false;
+        } else if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && jinja_caps.supports_tool_calls) {
+            parser = tools.build_parser(ctx);
+            pure_content = false;
+        } else {"""
+    if old_rf_branch in apsrc and "QWEN4_TOOLS_AND_JSON_SCHEMA" not in apsrc:
+        new_rf_branch = """        // QWEN4_TOOLS_AND_JSON_SCHEMA: allow tool calls OR schema-conformant JSON when both are requested
+        const bool allow_tools = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE && jinja_caps.supports_tool_calls;
+        if (has_response_format && allow_tools) {
+            auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            auto json_reply = ctx.reasoning_parser + p.space() + p.choice({
+                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                response_format
+            }) + p.end();
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                parser = tools.build_parser(ctx);
+            } else {
+                generation_params req_inputs = inputs;
+                req_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+                parser_build_context tool_ctx(p, req_inputs);
+                tool_ctx.extracting_reasoning = ctx.extracting_reasoning;
+                tool_ctx.content              = ctx.content;
+                tool_ctx.reasoning            = ctx.reasoning;
+                tool_ctx.reasoning_parser     = ctx.reasoning_parser;
+                parser = p.choice({
+                    tools.build_parser(tool_ctx),
+                    json_reply,
+                });
+            }
+            pure_content = false;
+        } else if (has_response_format) {
+            auto response_format = p.rule("response-format", p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)));
+            parser = ctx.reasoning_parser + p.space() + p.choice({
+                p.literal("```json") + p.space() + response_format + p.space() + p.literal("```"),
+                response_format
+            }) + p.end();
+            pure_content = false;
+        } else if (allow_tools) {
+            parser = tools.build_parser(ctx);
+            pure_content = false;
+        } else {"""
+        _write(ap_cpp, apsrc.replace(old_rf_branch, new_rf_branch, 1))
+        print("[15/15] Patched common/chat-auto-parser-generator.cpp (allow tools + response_format json_schema)")

@@ -28,8 +28,9 @@ def build_rules(profile: str) -> str:
     if profile == "gsq3-pro":
         # 100% BF16 GSQ3 experts + Q8_0 hc_* + Q4_0 dense + Q2_K/Q4_0 blk.40 MTP (~13.28 GiB)
         rules = [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q4_0" for s in DENSE_Q4]
-    elif profile == "gsq3-hcq5":
-        # 100% BF16 GSQ3 experts + pristine F32 router + Q5_0_R4 hc_* + Q4_0_R8 dense + Q2_K/Q4_0 blk.40 (~13.16 GiB)
+    elif profile in ("gsq3-hcq5", "quasar2s"):
+        # 100% BF16-calibrated GSQ3 or QUASAR-QAT IQ2_S experts + pristine F32 router + Q5_0_R4 hc_* + Q4_0_R8 dense + Q2_K/Q4_0 blk.40
+        # (13.16 GiB for GSQ3-HCQ5-F32R; 11.79 GiB for QUASAR2S-HCQ5-F32R + 10.73 GiB IQ4_NL n-gram = 22.52 GiB total)
         rules = (
             [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q4_0" for s in DENSE_Q4]
             + [f"^blk\\.([0-9]|[1-3][0-9])\\.{re.escape(s)}$=Q5_0" for s in HC_TENSORS]
@@ -73,7 +74,7 @@ def main():
     ap.add_argument("--input", required=True, help="Input GSQ shard-1 GGUF (*-00001-of-00002.gguf)")
     ap.add_argument("--ngram", required=True, help="Path to Qwen4-35B-A3B-ngram-Q8_0.gguf")
     ap.add_argument("--output-prefix", required=True, help="Output prefix (without -00001-of-00002.gguf)")
-    ap.add_argument("--profile", choices=["gsq3-pro", "gsq3-hcq5", "gsq3-hcq5-q8r", "gsq2-pro", "gsq3-compact"], default="gsq3-pro")
+    ap.add_argument("--profile", choices=["gsq3-pro", "gsq3-hcq5", "quasar2s", "gsq3-hcq5-q8r", "gsq2-pro", "gsq3-compact"], default="gsq3-pro")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     args = ap.parse_args()
 

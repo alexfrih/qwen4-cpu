@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# qwen4-cpu zero-friction cross-platform installer (Linux x86_64 prebuilt AVX2/AVX-512, macOS ARM64, WSL2)
+# qwen4-cpu zero-friction cross-platform installer (Linux x86_64 prebuilt AVX2/AVX2+VNNI/AVX-512, macOS ARM64, WSL2)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/alexfrih/qwen4-cpu/main/install.sh | bash -s -- --port 8080 --api-key sk-change-me
 set -euo pipefail
 
 REPO_SLUG="${QWEN4_REPO:-alexfrih/qwen4-cpu}"
-RELEASE_TAG="${QWEN4_RELEASE:-v1.1.0}"
+RELEASE_TAG="${QWEN4_RELEASE:-v1.2.0}"
 HF_MODEL_REPO="${QWEN4_HF_REPO:-alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF}"
 HF_NGRAM_REPO="ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 
@@ -126,7 +126,7 @@ done
 
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/models" "$INSTALL_DIR/webui" "$INSTALL_DIR/assets" "$INSTALL_DIR/scripts"
 
-# Detect RAM (GiB), CPU ISA (strict x86-64-v4 + VNNI + VBMI for AVX-512), and thread count
+# Detect RAM (GiB), CPU ISA (strict x86-64-v4 + VNNI + VBMI for AVX-512, else AVX2+VNNI, else AVX2), and thread count
 RAM_GB="16"
 ISA="avx2"
 CORES="4"
@@ -141,6 +141,13 @@ if [[ "$OS" = "Linux" ]]; then
      grep -qE '\bavx512_?vnni\b' /proc/cpuinfo 2>/dev/null && \
      grep -qE '\bavx512_?vbmi\b' /proc/cpuinfo 2>/dev/null; then
     ISA="avx512"
+  elif grep -qE '\bavx2\b' /proc/cpuinfo 2>/dev/null && \
+       grep -qE '\bavx_?vnni\b' /proc/cpuinfo 2>/dev/null; then
+    ISA="avx2-vnni"
+  fi
+  # Prebuilt avx2-vnni binaries were introduced in v1.2.0; fall back to avx2 on older pinned releases
+  if [[ "$ISA" = "avx2-vnni" && ( "$RELEASE_TAG" = "v1.0.0" || "$RELEASE_TAG" = "v1.1.0" ) ]]; then
+    ISA="avx2"
   fi
 elif [[ "$OS" = "Darwin" ]]; then
   RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
@@ -235,7 +242,17 @@ verify_sha256() {
   local file="$1"
   local asset="$2"
   local expected=""
-  if [[ "$RELEASE_TAG" = "v1.1.0" ]]; then
+  if [[ "$RELEASE_TAG" = "v1.2.0" ]]; then
+    case "$asset" in
+      qwen4-server-linux-x86_64-avx2)      expected="c7c6ac7dd76f631ab9b23251724a20d7db5c5fa78d029f2d668e785784842c3d" ;;
+      qwen4-server-linux-x86_64-avx2-vnni) expected="52c5a7146accb3cc3daffa36b03a24457f2f38cc052539f6e5c2133b8149b1a8" ;;
+      qwen4-server-linux-x86_64-avx512)    expected="db08959064b81dd5eb5b4386e436f037107272eb8c65c36a98ce8f93ba2e2734" ;;
+      qwen4-cli-linux-x86_64-avx2)         expected="1bf6f8c8a59e60fbb21a715a63fffddc9ff5b16e4e145da6ababbf14745af6a1" ;;
+      qwen4-cli-linux-x86_64-avx2-vnni)    expected="cc3ee34936da7ddd84c2e8bca3768906d0bb11b5fd0ebde722f8cbe35429e38a" ;;
+      qwen4-cli-linux-x86_64-avx512)       expected="ad4088bcea42a04bfa3ca21af45bb393b83f72c4ef578a54a5f286f4ac1dac3b" ;;
+      *) return 0 ;;
+    esac
+  elif [[ "$RELEASE_TAG" = "v1.1.0" ]]; then
     case "$asset" in
       qwen4-server-linux-x86_64-avx2)   expected="df72d66e85363e27367275583184496ac0609360f4a9295c125f3674a5710cd9" ;;
       qwen4-server-linux-x86_64-avx512) expected="a2f5de8da1864da6ee8c36e4eb350ec8f9d1fc8d1787378b05a112d5603b5f80" ;;
@@ -303,12 +320,13 @@ elif [[ "$OS" = "Darwin" && "$ARCH" = "arm64" ]]; then
     exit 1
   fi
   echo "[qwen4] Building native Apple Silicon pure-CPU engine (~90-150s)..."
+  IK_COMMIT="${QWEN4_IK_COMMIT:-7d93f1eef231b2380844ebb5ea7ff73e5af6ef8c}"
   mkdir -p "$INSTALL_DIR/src"
-  if [[ ! -f "$INSTALL_DIR/src/ik_llama.cpp/.qwen4_extracted" ]]; then
+  if [[ ! -f "$INSTALL_DIR/src/ik_llama.cpp/.qwen4_extracted_${IK_COMMIT}" ]]; then
     mkdir -p "$TMP_TAR/ik_llama_src"
-    curl -fsSL "https://github.com/ikawrakow/ik_llama.cpp/archive/refs/heads/main.tar.gz" \
+    curl -fsSL "https://github.com/ikawrakow/ik_llama.cpp/archive/${IK_COMMIT}.tar.gz" \
       | tar -xz --strip-components=1 -C "$TMP_TAR/ik_llama_src"
-    touch "$TMP_TAR/ik_llama_src/.qwen4_extracted"
+    touch "$TMP_TAR/ik_llama_src/.qwen4_extracted_${IK_COMMIT}"
     rm -rf "$INSTALL_DIR/src/ik_llama.cpp"
     mv "$TMP_TAR/ik_llama_src" "$INSTALL_DIR/src/ik_llama.cpp"
   fi

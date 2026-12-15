@@ -267,12 +267,14 @@ def find_model(override: str = "", variant: str = "auto") -> str | None:
     win_models = str(pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "qwen4-cpu" / "models") if os.environ.get("LOCALAPPDATA") else ""
     swift_pats = (
         "Swift-Qwen4-GSQ3-HCQ5-F32R-00001-of-00002.gguf",
+        "Swift-Qwen4-QUASAR2S-HCQ5-F32R-00001-of-00002.gguf",
         "Swift-Qwen4-GSQ3-ActiveSlim-Pro-00001-of-00002.gguf",
         "Swift-Qwen4-*-00001-of-*.gguf",
         "Swift-Qwen4-*.gguf",
     )
     base_pats = (
         "Qwen4-GSQ3-HCQ5-F32R-00001-of-00002.gguf",
+        "Qwen4-QUASAR2S-HCQ5-F32R-00001-of-00002.gguf",
         "Qwen4-GSQ3-HCQ5-Q8R-00001-of-00002.gguf",
         "Qwen4-GSQ3-ActiveSlim-Pro-00001-of-00002.gguf",
         "Qwen4-GSQ2-ActiveSlim-Pro-00001-of-00002.gguf",
@@ -285,7 +287,7 @@ def find_model(override: str = "", variant: str = "auto") -> str | None:
     elif variant == "base":
         pats = base_pats
     else:
-        pats = (*base_pats[:4], *swift_pats[:3], *base_pats[4:])
+        pats = (*base_pats[:5], *swift_pats[:4], *base_pats[5:])
 
     def _is_usable(path: str) -> bool:
         name = os.path.basename(path).lower()
@@ -645,7 +647,7 @@ def main() -> int:
     p_inst.add_argument("--parallel", type=int, default=1, help="Concurrent decode slots (-np N); >1 enables batched multi-user throughput (disables speculation)")
     p_inst.add_argument("--draft-model", default="", help="Optional DFlash/DFlash2 GGUF draft model path (single-slot opt-in)")
     p_inst.add_argument("--spec-autotune", action="store_true", help="Enable single-stage MTP dynamic autotuning (useful at 12k+ long context)")
-    p_inst.add_argument("--profile", choices=["", "gsq3-hcq5", "gsq3-hcq5-q8r", "gsq3-pro", "gsq2-pro", "gsq3-compact"], default="", help="Optional quant profile override (default: gsq3-hcq5)")
+    p_inst.add_argument("--profile", choices=["", "gsq3-hcq5", "quasar2s", "gsq3-hcq5-q8r", "gsq3-pro", "gsq2-pro", "gsq3-compact"], default="", help="Optional quant profile override (default: gsq3-hcq5; quasar2s uses QUASAR-QAT IQ2_S + 11.5 GB IQ4_NL n-gram)")
     p_inst.add_argument("--no-webui", action="store_true")
     p_inst.add_argument("--no-reasoning", action="store_true", help="Disable thinking (-rea off) for coding agents / tool APIs")
     p_inst.add_argument("--variant", choices=["base", "swift"], default="base", help="Model weights: base (Qwen4-35B-A3B) or swift (ukisai Swift-Qwen4-35B-A3B, -57%% total tokens on CPU coding eval)")

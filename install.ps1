@@ -4,13 +4,13 @@
 # Optional env vars:
 #   $env:QWEN4_DIR, $env:QWEN4_PORT, $env:QWEN4_API_KEY, $env:QWEN4_VARIANT="base|swift", $env:QWEN4_LOW_RAM="1",
 #   $env:QWEN4_FULL_VOCAB="1", $env:QWEN4_CODE_VOCAB="1", $env:QWEN4_PARALLEL="4", $env:QWEN4_DRAFT_MODEL="...",
-#   $env:QWEN4_SPEC_AUTOTUNE="1", $env:QWEN4_ISA="avx2|avx512", $env:QWEN4_NO_START="1", $env:QWEN4_SKIP_WEIGHTS="1"
+#   $env:QWEN4_SPEC_AUTOTUNE="1", $env:QWEN4_ISA="avx2|avx2-vnni|avx512", $env:QWEN4_NO_START="1", $env:QWEN4_SKIP_WEIGHTS="1"
 & {
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $RepoSlug    = if ($env:QWEN4_REPO)         { $env:QWEN4_REPO }         else { "alexfrih/qwen4-cpu" }
-$ReleaseTag  = if ($env:QWEN4_RELEASE)      { $env:QWEN4_RELEASE }      else { "v1.1.0" }
+$ReleaseTag  = if ($env:QWEN4_RELEASE)      { $env:QWEN4_RELEASE }      else { "v1.2.0" }
 $HfModelRepo = if ($env:QWEN4_HF_REPO)      { $env:QWEN4_HF_REPO }      else { "alexfrih/Qwen4-35B-A3B-GSQ3-CPU-GGUF" }
 $HfNgramRepo = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 
@@ -70,10 +70,18 @@ $HasAvx512F = $false
 try { $HasAvx512F = [Qwen4CpuCheck]::IsProcessorFeaturePresent(41) } catch {}
 
 # Default to universal avx2.exe on Windows (works on all x86_64 CPUs 2014-2026 and outperformed
-# avx512 under Win64 ABI on Intel Ice Lake in live tests; opt-in via $env:QWEN4_ISA="avx512").
+# avx512 under Win64 ABI on Intel Ice Lake in live tests; opt-in via $env:QWEN4_ISA="avx2-vnni" or "avx512").
 $Isa = "avx2"
-if ($env:QWEN4_ISA -eq "avx512") {
-    $Isa = "avx512"
+if ($env:QWEN4_ISA) {
+    $ReqIsa = $env:QWEN4_ISA.ToLowerInvariant()
+    if ($ReqIsa -eq "avx2" -or $ReqIsa -eq "avx2-vnni" -or $ReqIsa -eq "avx512") {
+        $Isa = $ReqIsa
+    } else {
+        throw "[qwen4] Unknown QWEN4_ISA '$env:QWEN4_ISA' (expected: avx2, avx2-vnni, or avx512)."
+    }
+}
+if ($Isa -eq "avx2-vnni" -and ($ReleaseTag -eq "v1.0.0" -or $ReleaseTag -eq "v1.1.0")) {
+    $Isa = "avx2"
 }
 
 $LowRam = $false
@@ -128,11 +136,14 @@ function Verify-Sha256($FilePath, $ExpectedHash, $Label) {
 }
 
 $ExpectedHashes = @{
-    "v1.1.0:qwen4-server-windows-x86_64-avx2.exe"   = "7a1fdeed7a49091c4734c88f6b051cf0282e353ac8ba02c97a841072d8edea88"
-    "v1.1.0:qwen4-server-windows-x86_64-avx512.exe" = "b8693a3de3b0e9e0034e7b8efc02159a905d30b026fbb2dba6f3298270c8a4e0"
-    "v1.0.0:qwen4-server-windows-x86_64-avx2.exe"   = "859e621133893be10c6e35b159a598160e15b5cea6863a45ee1bff78c6bba139"
-    "v1.0.0:qwen4-server-windows-x86_64-avx512.exe" = "bef1d09820f9c544b0bc8ebf094db8944a2a61acdd8dcf52f20eda09164874ab"
-    "python-3.12.8-embed-amd64.zip"                 = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
+    "v1.2.0:qwen4-server-windows-x86_64-avx2.exe"      = "ecbfcf1b341e8df63472e83dc867cebf5006a18bdeb69d8b49a0e699c13564e5"
+    "v1.2.0:qwen4-server-windows-x86_64-avx2-vnni.exe" = "a4970225e889065964386104c09c585878802fbf805892b845704d4f8ad51bb5"
+    "v1.2.0:qwen4-server-windows-x86_64-avx512.exe"    = "467e97ce0f0c55b35c5da452089c18c6967f02e77e571d9597dbf53ed4ab2d0f"
+    "v1.1.0:qwen4-server-windows-x86_64-avx2.exe"      = "7a1fdeed7a49091c4734c88f6b051cf0282e353ac8ba02c97a841072d8edea88"
+    "v1.1.0:qwen4-server-windows-x86_64-avx512.exe"    = "b8693a3de3b0e9e0034e7b8efc02159a905d30b026fbb2dba6f3298270c8a4e0"
+    "v1.0.0:qwen4-server-windows-x86_64-avx2.exe"      = "859e621133893be10c6e35b159a598160e15b5cea6863a45ee1bff78c6bba139"
+    "v1.0.0:qwen4-server-windows-x86_64-avx512.exe"    = "bef1d09820f9c544b0bc8ebf094db8944a2a61acdd8dcf52f20eda09164874ab"
+    "python-3.12.8-embed-amd64.zip"                    = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
 }
 
 try {
