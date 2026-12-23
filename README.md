@@ -397,3 +397,10 @@ MIT License: see [LICENSE](LICENSE).
   <img src="assets/qwen4-cpu-mark.svg" alt="qwen4-cpu" width="32" height="32"><br>
   <sub><b>qwen4-cpu</b> &nbsp;&middot;&nbsp; Engineered by <a href="https://github.com/alexfrih">Alexandre Frih</a> &nbsp;&middot;&nbsp; MIT License</sub>
 </p>
+
+## How we fix
+
+**Root-cause fix, never a band-aid or a hack.** Before proposing a fix, and again before calling it done: name the
+cause in one sentence, check that the fix holds for every user, machine and vendor (no special-casing, nothing
+hardcoded for one case), and add the test that fails without it. A stopgap is allowed only when production is down:
+say it is one, and replace it in the same piece of work.
